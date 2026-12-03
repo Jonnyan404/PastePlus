@@ -42,7 +42,7 @@ fi
 
 DMG_BASENAME="${APP_NAME}-${VERSION}-${BUILD_NUMBER}"
 DMG_PATH="$DIST_DIR/${DMG_BASENAME}.dmg"
-ZIP_PATH="$DIST_DIR/${DMG_BASENAME}.zip"
+UPDATE_ARCHIVE_PATH="$DIST_DIR/${DMG_BASENAME}.tar.xz"
 SKIP_NOTARIZE="${PASTEPLUS_SKIP_NOTARIZE:-0}"
 NOTARIZE_ENABLED=0
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pasteplus-dmg.XXXXXX")"
@@ -119,12 +119,12 @@ fi
 
 rm -f "$DMG_PATH" "$DIST_DIR/$APP_NAME.dmg"
 for attempt in 1 2 3; do
+  # 最低系统要求为 macOS 14.0，使用 macOS 10.15+ 原生支持的 ULMO (LZMA) 显著缩小 DMG 体积。
   if hdiutil create \
     -volname "$APP_NAME $VERSION" \
     -srcfolder "$STAGE" \
     -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
+    -format ULMO \
     "$DMG_PATH" >/dev/null; then
     break
   fi
@@ -156,9 +156,15 @@ if [[ "$NOTARIZE_ENABLED" -eq 1 ]]; then
   echo "✅ Notarization and stapling complete."
 fi
 
-rm -f "$ZIP_PATH" "$DIST_DIR/$APP_NAME.zip"
-ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
-ln -sfn "$(basename "$ZIP_PATH")" "$DIST_DIR/$APP_NAME.zip"
+# Sparkle 2（含全部历史已装版本）原生支持 .tar.xz（SUPipedUnarchiver -> /usr/bin/tar -zxC）；
+# 从已清理扩展属性且保留公证票据（Contents/CodeResources）的 $STAGE 打包，并禁用 AppleDouble 侧车文件。
+rm -f "$UPDATE_ARCHIVE_PATH" "$DIST_DIR/$APP_NAME.tar.xz"
+COPYFILE_DISABLE=1 /usr/bin/tar \
+  -cJf "$UPDATE_ARCHIVE_PATH" \
+  --options xz:compression-level=9 \
+  -C "$STAGE" \
+  "$APP_NAME.app"
+ln -sfn "$(basename "$UPDATE_ARCHIVE_PATH")" "$DIST_DIR/$APP_NAME.tar.xz"
 
 echo "$DMG_PATH"
-echo "$ZIP_PATH"
+echo "$UPDATE_ARCHIVE_PATH"

@@ -1,5 +1,4 @@
 import AppKit
-import LucideIcons
 import SwiftUI
 
 /// 沿用界面的语义键，集中映射到 Lucide，避免各处直接依赖资源名称。
@@ -103,17 +102,40 @@ enum AppSymbols {
         "tray.and.arrow.down": "folder-input"
     ]
 
-    /// 打包时读取内置资源，开发构建交给 SwiftPM 定位资源包。
-    private static let resourceBundle = Bundle.main.url(
-        forResource: "LucideIcons_LucideIcons", withExtension: "bundle"
-    ).flatMap { Bundle(url: $0) }
+    /// 缓存已解码的矢量模板图标；`NSCache` 本身线程安全，避免重复读盘。
+    private nonisolated(unsafe) static let iconCache = NSCache<NSString, NSImage>()
+
+    private static let resourceSubdirectory = "LucideIcons"
+
+    /// 发行 `.app` 已将图标目录直接放入 `Contents/Resources/LucideIcons`；
+    /// 命中时不再访问 `Bundle.module`，避免缺图时触发 SwiftPM 生成代码的 `fatalError`。
+    private static let usesMainBundleIcons: Bool = {
+        guard let resourceURL = Bundle.main.resourceURL else { return false }
+        var isDirectory: ObjCBool = false
+        let path = resourceURL.appendingPathComponent(resourceSubdirectory).path
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }()
+
+    /// 发行 `.app` 直接从 `Contents/Resources/LucideIcons` 读取；裸 `swift build/run` 走 `Bundle.module`。
+    private static func loadVendoredIcon(named name: String) -> NSImage? {
+        let key = name as NSString
+        if let cached = iconCache.object(forKey: key) {
+            return cached
+        }
+        let bundle = usesMainBundleIcons ? Bundle.main : Bundle.module
+        guard let url = bundle.url(forResource: name, withExtension: "pdf", subdirectory: resourceSubdirectory),
+              let image = NSImage(contentsOf: url)
+        else {
+            return nil
+        }
+        iconCache.setObject(image, forKey: key)
+        return image
+    }
 
     /// 复制后再调整尺寸和模板属性，避免污染资源缓存中的共享图像。
     static func image(for systemName: String, pointSize: CGFloat = 13) -> NSImage {
-        let source = lucideNames[systemName].flatMap { name in
-            if let resourceBundle { return resourceBundle.image(forResource: name) }
-            return NSImage.image(lucideId: name)
-        } ?? NSImage(systemSymbolName: systemName, accessibilityDescription: nil)
+        let source = lucideNames[systemName].flatMap { loadVendoredIcon(named: $0) }
+            ?? NSImage(systemSymbolName: systemName, accessibilityDescription: nil)
             ?? NSImage(size: NSSize(width: pointSize, height: pointSize))
         let image = source.copy() as! NSImage
         image.size = NSSize(width: pointSize, height: pointSize)

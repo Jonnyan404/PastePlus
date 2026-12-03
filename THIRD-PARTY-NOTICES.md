@@ -7,7 +7,6 @@ PastePlus incorporates or links against the following third-party open-source li
 | Package | Version | License | Source |
 | --- | --- | --- | --- |
 | Sparkle | `2.9.6` | MIT (with BSD-2-Clause / zlib subcomponents) | https://github.com/sparkle-project/Sparkle |
-| lucide-icons-swift | `1.48.0` | ISC (portions MIT) | https://github.com/JakubMazur/lucide-icons-swift |
 | SQLite3 (macOS System) | System | Public Domain | https://www.sqlite.org |
 
 ## Windows Dependencies (`windows/Directory.Packages.props`)
@@ -34,5 +33,5 @@ PastePlus incorporates or links against the following third-party open-source li
 
 ## Platform Fonts & Icons
 
-- **macOS:** Uses bundled subset of Lucide Icons (ISC) and Apple system SF Symbols / fonts.
+- **macOS:** Uses a vendored subset of 84 Lucide vector PDF icons sourced from `lucide-icons-swift` `1.48.0` (ISC, see `Resources/Lucide-LICENSE`, https://github.com/JakubMazur/lucide-icons-swift) and Apple system SF Symbols / fonts.
 - **Windows:** Uses Windows system `Segoe Fluent Icons` glyphs (no third-party icon fonts bundled).

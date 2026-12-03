@@ -1,15 +1,6 @@
 {
-  "originHash" : "552d52534a56e94952fe34a8ed4709053c5b8902a2048ffd4a54d39002880591",
+  "originHash" : "88e1ef267e9a8b4bf475fa91e6f0eb053087fcab35004294a169a61403c97737",
   "pins" : [
-    {
-      "identity" : "lucide-icons-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/JakubMazur/lucide-icons-swift.git",
-      "state" : {
-        "revision" : "8077c8f3986d9164d6963daf6790c11a471cf070",
-        "version" : "1.48.0"
-      }
-    },
     {
       "identity" : "sparkle",
       "kind" : "remoteSourceControl",

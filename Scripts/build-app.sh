@@ -68,7 +68,8 @@ else
     APP_NAME="PastePlus"
     BUNDLE_IDENTIFIER="local.pasteplus"
     SCRATCH_DIR="$ROOT_DIR/.build"
-    SWIFT_BUILD_ARGS=(-c release)
+    # 独立 App 无需向外导出 PastePlusCore 等静态库符号，收敛导出表（约省 252 KB 未压缩 / 116 KB 压缩）。
+    SWIFT_BUILD_ARGS=(-c release -Xlinker -exported_symbol -Xlinker _main)
 fi
 VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
 BUILD_NUMBER="$(tr -d '[:space:]' < "$ROOT_DIR/BUILD_NUMBER")"
@@ -145,42 +146,74 @@ done < <(
         }
     '
 )
+# 正式包先归档独立 .dSYM 以便崩溃符号化，再剥离 N_STAB 调试映射（含本机路径）与非动态符号。
+# 必须在 DEBUG_TOOLS_MARKERS 检查之后执行，且调试版保留符号方便本地排障。
+if [[ "$DEBUG_TOOLS" != 1 ]]; then
+    DSYM_OUT="$DIST_DIR/$APP_NAME.dSYM"
+    rm -rf "$DSYM_OUT"
+    if [[ -d "$BIN_PATH/$PRODUCT_NAME.dSYM" ]]; then
+        ditto "$BIN_PATH/$PRODUCT_NAME.dSYM" "$DSYM_OUT"
+    else
+        xcrun dsymutil "$MACOS_DIR/$PRODUCT_NAME" -o "$DSYM_OUT"
+    fi
+    xcrun strip "$MACOS_DIR/$PRODUCT_NAME"
+fi
 cp "$SOURCE_RESOURCES_DIR/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 SPARKLE_FRAMEWORK="$(find "$SCRATCH_DIR/artifacts/sparkle/Sparkle/Sparkle.xcframework" -type d -name Sparkle.framework -print -quit)"
 if [[ -z "$SPARKLE_FRAMEWORK" || ! -d "$SPARKLE_FRAMEWORK" ]]; then
     echo "Missing Sparkle.framework; run swift package resolve first." >&2
     exit 1
 fi
-ditto "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/Sparkle.framework"
-# 只把 AppIcon.swift 映射到的图标打进发行包，避免携带 Lucide 全量资源。
-LUCIDE_SOURCE_DIR="$SCRATCH_DIR/checkouts/lucide-icons-swift/Sources/LucideIcons/icons.xcassets"
-LUCIDE_BUNDLE="$BIN_PATH/LucideIcons_LucideIcons.bundle"
-if [[ ! -d "$LUCIDE_SOURCE_DIR" || ! -f "$LUCIDE_BUNDLE/Contents/Info.plist" ]]; then
-    echo "Missing Lucide source resources: $LUCIDE_SOURCE_DIR" >&2
+SPARKLE_DEST="$FRAMEWORKS_DIR/Sparkle.framework"
+ditto "$SPARKLE_FRAMEWORK" "$SPARKLE_DEST"
+# 按主程序架构瘦身 Sparkle（如 arm64-only 发行时去掉 x86_64 切片），避免社区在 Intel/Universal 环境下误裁。
+APP_ARCHS="$(lipo -archs "$MACOS_DIR/$PRODUCT_NAME")"
+if [[ "$APP_ARCHS" != *" "* ]]; then
+    for sparkle_bin in \
+        "$SPARKLE_DEST/Versions/B/Sparkle" \
+        "$SPARKLE_DEST/Versions/B/Autoupdate" \
+        "$SPARKLE_DEST/Versions/B/Updater.app/Contents/MacOS/Updater"; do
+        if [[ -f "$sparkle_bin" ]] && lipo -archs "$sparkle_bin" | grep -Fw "$APP_ARCHS" >/dev/null; then
+            if [[ "$(lipo -archs "$sparkle_bin")" == *" "* ]]; then
+                lipo -thin "$APP_ARCHS" "$sparkle_bin" -output "${sparkle_bin}.thin"
+                mv "${sparkle_bin}.thin" "$sparkle_bin"
+            fi
+        fi
+    done
+fi
+# 移除运行期不需要的编译期头文件/模块定义，以及非沙盒应用未启用的 Sparkle XPCServices（并清理顶层符号链接）。
+rm -rf \
+    "$SPARKLE_DEST/Headers" "$SPARKLE_DEST/Versions/B/Headers" \
+    "$SPARKLE_DEST/PrivateHeaders" "$SPARKLE_DEST/Versions/B/PrivateHeaders" \
+    "$SPARKLE_DEST/Modules" "$SPARKLE_DEST/Versions/B/Modules" \
+    "$SPARKLE_DEST/XPCServices" "$SPARKLE_DEST/Versions/B/XPCServices"
+# 仅保留应用声明支持的语言资源（Base / en / zh_CN / zh-Hans）。
+while IFS= read -r lproj_dir; do
+    case "$(basename "$lproj_dir")" in
+        Base.lproj|en.lproj|zh_CN.lproj|zh-Hans.lproj) ;;
+        *) rm -rf "$lproj_dir" ;;
+    esac
+done < <(find "$SPARKLE_DEST" -type d -name '*.lproj')
+# 只把 AppIcon.swift 映射到的自托管 Lucide 矢量 PDF 打进发行包，并校验无缺失。
+LUCIDE_SOURCE_DIR="$ROOT_DIR/Sources/PastePlus/Resources/LucideIcons"
+if [[ ! -d "$LUCIDE_SOURCE_DIR" ]]; then
+    echo "Missing vendored Lucide icons directory: $LUCIDE_SOURCE_DIR" >&2
     exit 1
 fi
-LUCIDE_SUBSET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pasteplus-lucide.XXXXXX")"
-trap 'rm -rf "$LUCIDE_SUBSET_DIR"' EXIT
-mkdir -p "$LUCIDE_SUBSET_DIR/icons.xcassets" \
-    "$RESOURCES_DIR/LucideIcons_LucideIcons.bundle/Contents/Resources"
+mkdir -p "$RESOURCES_DIR/LucideIcons"
 while IFS= read -r icon_name; do
-    icon_source="$LUCIDE_SOURCE_DIR/$icon_name.imageset"
-    if [[ ! -d "$icon_source" ]]; then
-        echo "Missing mapped Lucide icon: $icon_name" >&2
+    icon_source="$LUCIDE_SOURCE_DIR/$icon_name.pdf"
+    if [[ ! -f "$icon_source" ]]; then
+        echo "Missing mapped Lucide icon: $icon_name ($icon_source)" >&2
         exit 1
     fi
-    cp -R "$icon_source" "$LUCIDE_SUBSET_DIR/icons.xcassets/"
+    install -m 644 "$icon_source" "$RESOURCES_DIR/LucideIcons/$icon_name.pdf"
 done < <(
     sed -n '/static let lucideNames/,/^    ]/p' "$ROOT_DIR/Sources/PastePlus/AppIcon.swift" \
         | sed -n 's/.*: "\([^"]*\)".*/\1/p' \
         | sort -u
 )
-xcrun actool "$LUCIDE_SUBSET_DIR/icons.xcassets" \
-    --compile "$RESOURCES_DIR/LucideIcons_LucideIcons.bundle/Contents/Resources" \
-    --platform macosx --minimum-deployment-target 14.0 --target-device mac
-cp "$LUCIDE_BUNDLE/Contents/Info.plist" \
-    "$RESOURCES_DIR/LucideIcons_LucideIcons.bundle/Contents/Info.plist"
-cp "$SCRATCH_DIR/checkouts/lucide-icons-swift/LICENSE" "$RESOURCES_DIR/Lucide-LICENSE"
+install -m 644 "$SOURCE_RESOURCES_DIR/Lucide-LICENSE" "$RESOURCES_DIR/Lucide-LICENSE"
 if [[ -f "$SOURCE_RESOURCES_DIR/MenuBarIconTemplate.png" ]]; then
     cp "$SOURCE_RESOURCES_DIR/MenuBarIconTemplate.png" "$RESOURCES_DIR/MenuBarIconTemplate.png"
 fi

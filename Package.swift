@@ -22,7 +22,6 @@ let package = Package(
         .library(name: "PastePlusCore", targets: ["PastePlusCore"])
     ],
     dependencies: [
-        .package(url: "https://github.com/JakubMazur/lucide-icons-swift.git", exact: "1.48.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.9.6")
     ],
     targets: [
@@ -34,8 +33,10 @@ let package = Package(
             name: "PastePlus",
             dependencies: [
                 "PastePlusCore",
-                .product(name: "LucideIcons", package: "lucide-icons-swift"),
                 .product(name: "Sparkle", package: "Sparkle")
+            ],
+            resources: [
+                .copy("Resources/LucideIcons")
             ],
             swiftSettings: debugToolsSettings,
             linkerSettings: [
