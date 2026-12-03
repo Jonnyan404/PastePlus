@@ -377,6 +377,58 @@ struct SettingsPanelView: View {
                 }
             }
 
+            SettingsGroup(title: L("文件保存", "File Saving")) {
+                SettingsRow(
+                    title: L("图片与下载位置", "Images & Downloads"),
+                    detail: exportDirectoryDetail,
+                    help: L("用于截图保存、钉图保存、历史下载、拼图与二维码导出", "Used for screenshots, pinned images, downloads, collages, and QR exports")
+                ) {
+                    HStack(spacing: 8) {
+                        if !appState.settings.exportDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button(L("恢复默认", "Reset")) {
+                                appState.updateSettings {
+                                    $0.exportDirectoryPath = ""
+                                }
+                            }
+                            .buttonStyle(CapsuleActionButtonStyle())
+                        }
+                        Button {
+                            chooseExportDirectory()
+                        } label: {
+                            Label(L("选择…", "Choose…"), appSymbol: "folder")
+                        }
+                        .buttonStyle(CapsuleActionButtonStyle())
+                    }
+                }
+
+                SettingsDivider()
+
+                SettingsRow(title: L("录屏保存位置", "Recording Save Location"), detail: recordPathDetail) {
+                    HStack(spacing: 8) {
+                        if !appState.settings.screenRecordSettings.outputDirectoryPath.isEmpty {
+                            Button(L("恢复默认", "Reset")) {
+                                appState.updateSettings {
+                                    $0.screenRecordSettings.outputDirectoryPath = ""
+                                }
+                            }
+                            .buttonStyle(CapsuleActionButtonStyle())
+                        }
+                        Button {
+                            chooseRecordOutputDirectory()
+                        } label: {
+                            Label(L("选择…", "Choose…"), appSymbol: "folder")
+                        }
+                        .buttonStyle(CapsuleActionButtonStyle())
+                    }
+                }
+
+                SettingsDivider()
+
+                SettingsRow(title: L("录屏每次询问保存位置", "Always Ask for Recordings")) {
+                    SettingsToggle(isOn: recordAskPathBinding)
+                }
+            }
+
             SettingsGroup(title: L("更新", "Updates")) {
                 SettingsRow(title: L("软件更新", "Software Update"), detail: updateStatusDetail) {
                     Button {
@@ -1162,33 +1214,6 @@ struct SettingsPanelView: View {
                 }
             }
 
-            SettingsGroup(title: L("保存", "Save")) {
-                SettingsRow(title: L("保存位置", "Save Location"), detail: recordPathDetail) {
-                    HStack(spacing: 8) {
-                        if !appState.settings.screenRecordSettings.outputDirectoryPath.isEmpty {
-                            Button(L("恢复默认", "Reset")) {
-                                appState.updateSettings {
-                                    $0.screenRecordSettings.outputDirectoryPath = ""
-                                }
-                            }
-                            .buttonStyle(CapsuleActionButtonStyle())
-                        }
-                        Button {
-                            chooseRecordOutputDirectory()
-                        } label: {
-                            Label(L("选择…", "Choose…"), appSymbol: "folder")
-                        }
-                        .buttonStyle(CapsuleActionButtonStyle())
-                    }
-                }
-
-                SettingsDivider()
-
-                SettingsRow(title: L("每次询问保存位置", "Always Ask")) {
-                    SettingsToggle(isOn: recordAskPathBinding)
-                }
-            }
-
             SettingsGroup(title: L("画面叠加", "Overlays")) {
                 SettingsRow(title: L("开始前倒计时", "Countdown Before Start")) {
                     SettingsToggle(isOn: recordCountdownBinding)
@@ -1310,6 +1335,32 @@ struct SettingsPanelView: View {
             return L("无麦克风权限，请在「系统设置 › 隐私与安全性 › 麦克风」中允许", "Microphone denied. Allow PastePlus in System Settings › Privacy & Security › Microphone")
         }
         return nil
+    }
+
+    private var exportDirectoryDetail: String {
+        let path = appState.settings.exportDirectoryPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.isEmpty {
+            return L("默认（下载）", "Default (Downloads)")
+        }
+        return path
+    }
+
+    private func chooseExportDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = L("选择", "Choose")
+        panel.message = L("选择图片与下载默认保存目录", "Choose the default folder for images and downloads")
+        panel.directoryURL = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: appState.settings.exportDirectoryPath
+        )
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        appState.updateSettings {
+            $0.exportDirectoryPath = url.path
+        }
     }
 
     private var recordPathDetail: String {
@@ -1439,8 +1490,8 @@ struct SettingsPanelView: View {
                 SettingsGroupHeader(
                     title: L("快速操作", "Quick Actions"),
                     help: L(
-                        "全局可用；文本含链接，按历史顺序取第 1–5 项（收藏按最近收藏），下载存至「下载」。",
-                        "Global; Text includes links. Picks #1–5 from history (Favorites by newest). Downloads save to Downloads."
+                        "全局可用；文本含链接，按历史顺序取第 1–5 项（收藏按最近收藏），下载存至「通用 › 文件保存」中的位置。",
+                        "Global; Text includes links. Picks #1–5 from history (Favorites by newest). Downloads save to the folder in General › File Saving."
                     )
                 ) {
                     Button {
@@ -2326,7 +2377,7 @@ private enum SettingsSection: CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .general: L("语言、启动与面板布局", "Language, startup, and layout")
+        case .general: L("语言、布局与文件保存", "Language, layout, and file saving")
         case .appearance: L("主题配色与面板背景", "Themes and panel backdrop")
         case .screenshot: L("截图样式与标注习惯", "Output style and annotations")
         case .history: L("历史上限、存储与清理", "Limits, storage, and cleanup")

@@ -182,6 +182,13 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func insertRecord(_ record: ClipboardRecord) async -> Bool {
+        await upsertRecordReturningPersisted(record) != nil
+    }
+
+    /// 写入记录并返回去重后实际落库的规范记录（失败或同事务被预算淘汰时返回 nil）。
+    @discardableResult
+    func upsertRecordReturningPersisted(_ record: ClipboardRecord) async -> ClipboardRecord? {
+        guard persistenceWritesAllowed else { return nil }
         if settingsSaveTask != nil {
             needsSettingsSaveAfterRecordInsert = true
         }
@@ -189,9 +196,9 @@ final class AppState: ObservableObject {
         settingsSaveTask = nil
         settingsSaveID = UUID()
         recordInsertDepth += 1
-        var cleanup = HistoryCleanupPreview()
+        let upsertResult: SQLiteDatabaseStore.RecordUpsertResult
         do {
-            cleanup = try await databasePersistence.upsertRecord(
+            upsertResult = try await databasePersistence.upsertRecord(
                 record,
                 limits: settings.historyLimits,
                 currentRecords: records,
@@ -200,24 +207,31 @@ final class AppState: ObservableObject {
         } catch {
             persistenceMessage = L("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)")
             finishRecordInsert()
-            return false
+            return nil
         }
         await refreshHistoryPage()
         historyRevision &+= 1
-        if record.imagePath != nil || cleanup.recordCount > 0 {
+        if record.imagePath != nil || upsertResult.cleanup.recordCount > 0 {
             // An upsert can replace a duplicate's image or evict old records.  Remove only
             // files no longer referenced by the committed database.
             scheduleManagedStorageOrphanCleanup()
         }
         finishRecordInsert()
-        return true
+        return upsertResult.persistedRecord
     }
 
+    /// 按主键读取完整数据库中的单条记录（不受历史面板分页或筛选影响）。
+    func fetchRecord(id: UUID) -> ClipboardRecord? {
+        databasePersistence.fetchRecord(id: id)
+    }
+
+    @discardableResult
     func insertClipboardPayload(
         _ payload: ClipboardPayload,
         sourceApplicationName: String? = nil,
         sourceApplicationBundleIdentifier: String? = nil
-    ) async -> Bool {
+    ) async -> ClipboardRecord? {
+        guard persistenceWritesAllowed else { return nil }
         let limits = settings.historyLimits
         do {
             let work = Task.detached(priority: .utility) {
@@ -274,38 +288,38 @@ final class AppState: ObservableObject {
             if case let .image(data, _, pasteboardData) = payload, let path = record.imagePath {
                 managedImageSizes[URL(fileURLWithPath: path).standardizedFileURL.path] = Int64(data.count) + Int64(pasteboardData?.count ?? 0)
             }
-            let inserted = await insertRecord(record)
-            if !inserted, let path = prepared.newlyWrittenImagePath {
+            let persisted = await upsertRecordReturningPersisted(record)
+            if persisted == nil, let path = prepared.newlyWrittenImagePath {
                 // The SQLite/JSON transaction rolled back.  Check once more before deleting in
                 // case a concurrent duplicate upsert committed the same content meanwhile.
                 let referenced = (try? databasePersistence.isImagePathReferenced(path)) ?? true
                 if !referenced { removeManagedFile(path: path, under: AppPaths.imagesDirectory) }
             }
-            return inserted
+            return persisted
         } catch is CancellationError {
-            return false
+            return nil
         } catch ClipboardRecordFactoryError.emptyText {
-            return false
+            return nil
         } catch ClipboardRecordFactoryError.emptyImage {
-            return false
+            return nil
         } catch ClipboardRecordFactoryError.textTooLarge {
             showClipboardFeedback(L("文本超过当前单条文本预算，已跳过。", "Text exceeded the per-item text limit and was skipped."))
-            return false
+            return nil
         } catch ClipboardRecordFactoryError.imageTooManyPixels(_) {
             showClipboardFeedback(L("图片超过剪贴板历史的大小或像素预算，已跳过。", "Image exceeded the clipboard history size or pixel limit and was skipped."))
-            return false
+            return nil
         } catch ClipboardRecordFactoryError.imageTooLarge {
             showClipboardFeedback(L("图片超过当前单张图片预算，已跳过。", "Image exceeded the per-image size limit and was skipped."))
-            return false
+            return nil
         } catch ClipboardRecordFactoryError.invalidImage {
             showClipboardFeedback(L("无法识别剪贴板图片，已跳过。", "Could not recognize the clipboard image and skipped it."))
-            return false
+            return nil
         } catch ClipboardIngestError.imageBudgetExceeded {
             showClipboardFeedback(L("图片超过剪贴板历史的大小或像素预算，已跳过。", "Image exceeded the clipboard history size or pixel limit and was skipped."))
-            return false
+            return nil
         } catch {
             showClipboardFeedback(L("无法保存剪贴板内容，请检查磁盘空间和文件权限。", "Could not save clipboard content. Check disk space and file permissions."))
-            return false
+            return nil
         }
     }
 

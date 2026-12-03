@@ -162,6 +162,54 @@ public sealed class HistoryServiceTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task IngestImageDirectlyEntersHistoryWithoutOverwritingClipboardAndDeduplicates()
+    {
+        var png = TestData.Png(160, 90);
+        _clipboard.Next = new ClipboardPayload.Text("user clipboard content");
+        _settings.Update(settings => settings with { IsMonitoringPaused = true });
+        var group = _service.CreateGroup("截图收集", 2, [], startCollecting: true);
+
+        var created = await _service.IngestImageAsync(png);
+        Assert.NotNull(created);
+        Assert.Null(_clipboard.LastWrittenImage);
+        Assert.Null(_clipboard.LastWrittenText);
+        Assert.Equal("PastePlus", created!.SourceName);
+        Assert.Equal(Environment.ProcessPath, created.SourceBundle);
+        Assert.True(created.IsFavorite);
+        Assert.Equal(created, _service.FindRecord(created.Id));
+        Assert.Contains(created.Id, _service.GroupMembers(group.Id).Select(r => r.Id));
+
+        // 相同图片再次钉图：复用已有记录 ID 并保留收藏状态与收藏夹成员关系。
+        _clock.Advance(TimeSpan.FromMinutes(3));
+        var deduped = await _service.IngestImageAsync(png);
+        Assert.NotNull(deduped);
+        Assert.Equal(created.Id, deduped!.Id);
+        Assert.True(deduped.IsFavorite);
+        Assert.Equal(1, _service.Query(new HistoryQuery()).TotalCount);
+
+        _service.Delete(deduped);
+        Assert.Null(_service.FindRecord(created.Id));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IngestImageOverHistoryLimitReturnsNullWithoutThrowing(bool exceedBytes)
+    {
+        _settings.Update(settings => settings with
+        {
+            HistoryLimits = settings.HistoryLimits with { MaximumImageBytes = 1024 * 1024, MaximumImagePixels = 1_000_000 },
+        });
+        var png = TestData.Png(exceedBytes ? 120 : 2000, exceedBytes ? 80 : 1000);
+        if (exceedBytes) Array.Resize(ref png, 1024 * 1024 + 1);
+
+        var result = await _service.IngestImageAsync(png);
+        Assert.Null(result);
+        Assert.Null(_clipboard.LastWrittenImage);
+        Assert.Empty(_service.Query(new HistoryQuery()).Records);
+    }
+
+    [Fact]
     public async Task CopiedTextIsStoredOnceWithPastePlusSource()
     {
         _clipboard.Next = new ClipboardPayload.Text("unrelated clipboard content");

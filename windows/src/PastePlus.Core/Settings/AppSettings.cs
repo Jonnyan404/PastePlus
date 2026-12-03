@@ -53,6 +53,8 @@ public enum HistoryPanelPlacement { Bottom, Top }
 public sealed record AppSettings
 {
     public RecordingPreferences Recording { get; init; } = new();
+    /// <summary>图片与下载的自定义保存位置（空字符串表示系统「下载」文件夹；与 mac exportDirectoryPath 键一致）。</summary>
+    public string ExportDirectoryPath { get; init; } = "";
     /// <summary>每小时自动检查更新（mac 自动检查更新，默认开）。</summary>
     public bool AutoCheckUpdates { get; init; } = true;
     /// <summary>

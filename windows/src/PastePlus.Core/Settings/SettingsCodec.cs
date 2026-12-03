@@ -59,6 +59,7 @@ public static class SettingsCodec
                 SystemAudio = ReadBool(recording, "recordSystemAudio") ?? false,
                 AskOutputPath = ReadBool(recording, "askOutputPathEveryTime") ?? true,
             },
+            ExportDirectoryPath = ReadString(root, "exportDirectoryPath")?.Trim() ?? "",
             CollageLayout = Math.Clamp(ReadInt(root, "windowsCollageLayout") ?? 7, 0, 9), CollageAspect = Math.Clamp(ReadInt(root, "windowsCollageAspect") ?? 0, 0, 4),
             CollageScale = Math.Clamp(ReadInt(root, "windowsCollageScale") ?? 1, 1, 3), CollageGap = Math.Clamp(ReadInt(root, "windowsCollageGap") ?? 0, 0, 120),
             CollageRadius = Math.Clamp(ReadInt(root, "windowsCollageRadius") ?? 0, 0, 200), CollagePadding = Math.Clamp(ReadInt(root, "windowsCollagePadding") ?? 0, 0, 120), CollageBackground = Math.Clamp(ReadInt(root, "windowsCollageBackground") ?? 0, 0, 2),
@@ -124,6 +125,7 @@ public static class SettingsCodec
         recording["recordSystemAudio"] = preferences.SystemAudio;
         recording["askOutputPathEveryTime"] = preferences.AskOutputPath;
         if (root["screenRecordSettings"] is not JsonObject) root["screenRecordSettings"] = recording;
+        root["exportDirectoryPath"] = settings.ExportDirectoryPath.Trim();
         root["windowsCollageLayout"] = settings.CollageLayout; root["windowsCollageAspect"] = settings.CollageAspect; root["windowsCollageScale"] = settings.CollageScale;
         root["windowsCollageGap"] = settings.CollageGap; root["windowsCollageRadius"] = settings.CollageRadius; root["windowsCollagePadding"] = settings.CollagePadding; root["windowsCollageBackground"] = settings.CollageBackground;
         root["windowsCollageBorder"] = settings.CollageBorder; root["windowsCollageCanvasRadius"] = settings.CollageCanvasRadius;

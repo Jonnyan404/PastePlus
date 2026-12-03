@@ -152,6 +152,8 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
     public var collageExportScale: CollageExportScale
     public var lastCollageTemplateID: String
     public var screenshotStyle: ScreenshotStyle
+    /// Default directory for exported images and downloads; empty falls back to system Downloads.
+    public var exportDirectoryPath: String
     public var screenRecordSettings: ScreenRecordSettings
     public var theme: AppTheme
     /// 界面语言；旧版本配置缺失该字段时回落到跟随系统。
@@ -196,6 +198,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         case collageExportScale
         case lastCollageTemplateID
         case screenshotStyle
+        case exportDirectoryPath
         case screenRecordSettings
         case theme
         case language
@@ -239,6 +242,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         collageExportScale = settings.collageExportScale
         lastCollageTemplateID = settings.lastCollageTemplateID
         screenshotStyle = settings.screenshotStyle
+        exportDirectoryPath = settings.exportDirectoryPath
         screenRecordSettings = settings.screenRecordSettings
         theme = settings.theme
         language = settings.language
@@ -310,6 +314,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         lastCollageTemplateID = try container.decodeIfPresent(String.self, forKey: .lastCollageTemplateID)
             ?? CollageTemplateCatalog.default.id
         screenshotStyle = try container.decodeIfPresent(ScreenshotStyle.self, forKey: .screenshotStyle) ?? .default
+        exportDirectoryPath = try container.decodeIfPresent(String.self, forKey: .exportDirectoryPath) ?? ""
         screenRecordSettings = try container.decodeIfPresent(ScreenRecordSettings.self, forKey: .screenRecordSettings) ?? .default
         let legacyAppearance = try container.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? .dark
         theme = (try? container.decodeIfPresent(AppTheme.self, forKey: .theme))
@@ -353,6 +358,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             collageExportScale: collageExportScale,
             lastCollageTemplateID: lastCollageTemplateID,
             screenshotStyle: screenshotStyle,
+            exportDirectoryPath: exportDirectoryPath,
             screenRecordSettings: screenRecordSettings,
             theme: theme,
             language: language,

@@ -106,6 +106,9 @@ struct QRCodeListContent: View {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = "PastePlus-QRCode-\(qrCode.id.uuidString.prefix(8)).png"
+        panel.directoryURL = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: appState.settings.exportDirectoryPath
+        )
         guard panel.runModal() == .OK, let destination = panel.url else {
             return
         }

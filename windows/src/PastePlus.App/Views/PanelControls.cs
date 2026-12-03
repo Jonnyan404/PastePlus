@@ -61,6 +61,8 @@ internal static class PanelControls
         public const string MultiSelect = "\uE762";
         public const string RemoveFromFolder = "\uECC9";
         public const string Unfavorite = "\uE8D9";
+        public const string Save = "\uE74E";
+        public const string Ocr = "\uE7C3";
     }
 
     /// <summary>

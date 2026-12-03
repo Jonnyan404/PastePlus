@@ -198,8 +198,9 @@ public sealed partial class HistoryStore : IDisposable
     /// <summary>
     /// 写入一条记录；内容哈希相同的旧记录会被更新并移到最前（保留原 ID 和收藏状态），
     /// 收集模式下同时加入目标收藏夹，随后在同一事务里执行预算清理。
+    /// 返回写入后的规范记录（命中去重时为原 ID 与保留的收藏状态；若在同一事务内被预算清理则返回 null）。
     /// </summary>
-    public CleanupResult Upsert(ClipboardRecord record, ClipboardHistoryLimits limits, Guid? addingToGroup = null, byte[]? imageBytes = null)
+    public ClipboardRecord? Upsert(ClipboardRecord record, ClipboardHistoryLimits limits, Guid? addingToGroup = null, byte[]? imageBytes = null)
     {
         lock (_gate)
         {
@@ -258,7 +259,7 @@ public sealed partial class HistoryStore : IDisposable
                 throw;
             }
             AfterWrite(plan);
-            return plan.Result;
+            return FindByIdUnlocked(incoming.Id);
         }
     }
 
@@ -374,6 +375,16 @@ public sealed partial class HistoryStore : IDisposable
     }
 
     // ───────────────────────── 查询 ─────────────────────────
+
+    /// <summary>按主键查询单条记录（钉图右键菜单实时读取收藏状态与存在性，不受当前分页筛选限制）。</summary>
+    public ClipboardRecord? FindById(Guid id)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return FindByIdUnlocked(id);
+        }
+    }
 
     public HistoryPage Query(HistoryQuery query, CancellationToken cancellation = default)
     {
@@ -688,6 +699,11 @@ public sealed partial class HistoryStore : IDisposable
             ("$search", SearchText.Normalize(record.Text ?? record.UrlString ?? record.Preview)),
             ("$favorited", record.FavoritedAt is { } fav ? UnixTime.ToSeconds(fav) : null));
     }
+
+    private ClipboardRecord? FindByIdUnlocked(Guid id) =>
+        ReadRecords(
+            $"SELECT {RecordColumns} FROM clipboard_records WHERE id = $id LIMIT 1",
+            [("$id", Key(id))]).FirstOrDefault();
 
     private ClipboardRecord? FindByHash(string hash) =>
         ReadRecords(

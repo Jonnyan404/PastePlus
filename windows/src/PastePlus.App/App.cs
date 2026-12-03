@@ -410,9 +410,9 @@ public sealed partial class App : Application, IXamlMetadataProvider
             if (record is null) { _notifier.Show("PastePlus", L("这个位置还没有记录。", "No item at this position yet.")); return; }
             if (binding.Action == QuickAction.Download)
             {
-                var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
-                await Task.Run(() => ClipboardRecordExport.Save(record, _history.ImageFilePath(record), downloads));
-                _notifier.Show("PastePlus", L("已保存到下载文件夹。", "Saved to Downloads."));
+                var directory = ExportPaths.ResolveExportDirectory(_settings.Current);
+                await Task.Run(() => ClipboardRecordExport.Save(record, _history.ImageFilePath(record), directory));
+                _notifier.Show("PastePlus", ExportPaths.SavedNotice(directory) + L("。", "."));
             }
             else if (binding.Action == QuickAction.Pin) await PinRecordAsync(record);
             else
@@ -673,7 +673,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
                 host.Placement = placement;
                 try
                 {
-                    var window = new ScreenshotWindow(host, frame, Palette.For(_settings.Current), windows, _settings, _history.CopyImageAsync, _history.CopyTextAsync, (png, cornerRadius) => PinImageAsync(png, originalSize: true, cornerRadius: cornerRadius), EndScreenshot,
+                    var window = new ScreenshotWindow(host, frame, Palette.For(_settings.Current), windows, _settings, _history.CopyImageAsync, _history.CopyTextAsync, PinScreenshotAsync, EndScreenshot,
                         message => _notifier.Show("PastePlus", message)) { OcrOnSelection = ocr };
                     window.MediaWindowOpened += (_, media) =>
                     {
@@ -726,16 +726,41 @@ public sealed partial class App : Application, IXamlMetadataProvider
         if (!_shuttingDown) MemoryTrim.Schedule();
     }
 
-    private async Task PinImageAsync(byte[] png, bool originalSize = false, double cornerRadius = 0)
+    private PinWindowServices CreatePinServices() =>
+        new(_history, _settings, _clipboard.WriteImageAsync, AddPngToCollageAsync, message => _notifier.Show("PastePlus", message));
+
+    private async Task AddPngToCollageAsync(byte[] png)
     {
-        var pin = await PinWindow.FromImageAsync(png, Palette.For(_settings.Current), _clipboard.WriteImageAsync,
-            message => _notifier.Show("PastePlus", message), cornerRadius);
+        try
+        {
+            if (_shuttingDown) return;
+            OpenCollage();
+            if (_collageWindow is { } collage) await collage.AddAsync(png);
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图加入拼图失败", error);
+            _notifier.Show("PastePlus", L("无法把图片加入拼图。", "Unable to add image to collage."));
+        }
+    }
+
+    /// <summary>截图（含长截图）钉图时主动入历史（不覆盖系统剪贴板），再把规范记录 ID 关联到钉图窗口。</summary>
+    private async Task PinScreenshotAsync(byte[] png, double cornerRadius)
+    {
+        var record = await _history.IngestImageAsync(png);
+        if (_shuttingDown) return;
+        await PinImageAsync(png, originalSize: true, cornerRadius: cornerRadius, linkedRecordId: record?.Id);
+    }
+
+    private async Task PinImageAsync(byte[] png, bool originalSize = false, double cornerRadius = 0, Guid? linkedRecordId = null)
+    {
+        var pin = await PinWindow.FromImageAsync(png, Palette.For(_settings.Current), CreatePinServices(), cornerRadius, linkedRecordId);
         PresentPin(pin, originalSize);
     }
 
     /// <summary>
     /// 图片按原始像素（100%）钉图，与截图钉图一致，超出屏幕可拖动或滚轮缩放（mac 历史钉图限制在 520×720 内，Windows 按用户要求不限制）；
-    /// 文本与链接按当前主题渲染为卡片；成功后再收起历史。
+    /// 文本与链接按当前主题渲染为卡片；成功后再收起历史。所有入口均关联原记录 ID，右键可直接管理历史。
     /// </summary>
     private async Task PinRecordAsync(PastePlus.Core.Models.ClipboardRecord record)
     {
@@ -744,18 +769,17 @@ public sealed partial class App : Application, IXamlMetadataProvider
             if (record.Kind == PastePlus.Core.Models.ClipboardKind.Image)
             {
                 var path = _history.ImageFilePath(record) ?? throw new FileNotFoundException(L("图片已不存在", "Image file no longer exists"));
-                await PinImageAsync(await File.ReadAllBytesAsync(path), originalSize: true);
+                await PinImageAsync(await File.ReadAllBytesAsync(path), originalSize: true, linkedRecordId: record.Id);
             }
             else if (record.Kind == PastePlus.Core.Models.ClipboardKind.File && record.FilePaths is [var filePath] && await PixelImages.FilePinPreviewAsync(filePath) is { } preview)
             {
-                await PinImageAsync(preview, originalSize: true);
+                await PinImageAsync(preview, originalSize: true, linkedRecordId: record.Id);
             }
             else
             {
                 var text = record.Kind == PastePlus.Core.Models.ClipboardKind.File ? string.Join("\n", record.FilePaths.Select(Path.GetFileName)) : record.Text ?? record.UrlString ?? record.Preview;
                 if (string.IsNullOrWhiteSpace(text)) return;
-                PresentPin(PinWindow.FromText(text, Palette.For(_settings.Current), _clipboard.WriteImageAsync,
-                    message => _notifier.Show("PastePlus", message)));
+                PresentPin(PinWindow.FromText(text, Palette.For(_settings.Current), CreatePinServices(), record.Id));
             }
             _historyWindow.HideForQuickAction();
         }
@@ -798,7 +822,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
     {
         _trayWindow.Hide();
         var started = System.Diagnostics.Stopwatch.StartNew();
-        var window = new UtilitiesWindow(_store, Palette.For(_settings.Current), _clipboard.WriteImageAsync, qr, _settings.Current.TodoPanelOnLeft);
+        var window = new UtilitiesWindow(_store, _settings, Palette.For(_settings.Current), _clipboard.WriteImageAsync, qr, _settings.Current.TodoPanelOnLeft);
         if (started.ElapsedMilliseconds > 150) Log.Info($"待办窗口创建耗时 {started.ElapsedMilliseconds} ms");
         _utilities.Add(window); window.WhenClosed(() => { _utilities.Remove(window); MemoryTrim.Schedule(); }); window.Activate();
         return window;

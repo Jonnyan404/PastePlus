@@ -316,6 +316,8 @@ public struct AppSettings: Equatable, Sendable {
     public var lastCollageTemplateID: String
     /// Corner radius / shadow applied when copying or exporting screenshots.
     public var screenshotStyle: ScreenshotStyle
+    /// Default directory for exported images and downloads (empty = system Downloads).
+    public var exportDirectoryPath: String
     /// Region recording defaults (duration, fps, overlays).
     public var screenRecordSettings: ScreenRecordSettings
     public var theme: AppTheme
@@ -370,6 +372,7 @@ public struct AppSettings: Equatable, Sendable {
         collageExportScale: CollageExportScale = .x2,
         lastCollageTemplateID: String = CollageTemplateCatalog.default.id,
         screenshotStyle: ScreenshotStyle = .default,
+        exportDirectoryPath: String = "",
         screenRecordSettings: ScreenRecordSettings = .default,
         theme: AppTheme = .ink,
         language: AppLanguage = .system,
@@ -404,6 +407,7 @@ public struct AppSettings: Equatable, Sendable {
         self.collageExportScale = collageExportScale
         self.lastCollageTemplateID = lastCollageTemplateID
         self.screenshotStyle = screenshotStyle
+        self.exportDirectoryPath = exportDirectoryPath
         self.screenRecordSettings = screenRecordSettings
         self.theme = appearance.map { AppTheme(legacyAppearance: $0) } ?? theme
         self.language = language

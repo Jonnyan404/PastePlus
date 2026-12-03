@@ -9,6 +9,7 @@ public enum ClipboardHistoryBudget {
     public static let maximumImagePixels = Int(ClipboardHistoryLimits.defaultImagePixels)
 
     public struct UpsertResult: Sendable {
+        public let committedRecord: ClipboardRecord
         public let replacedRecord: ClipboardRecord?
         public let evictedRecords: [ClipboardRecord]
 
@@ -43,7 +44,7 @@ public enum ClipboardHistoryBudget {
             maximumRecordCount: maximumRecordCount,
             maximumTotalTextBytes: maximumTotalTextBytes
         )
-        return UpsertResult(replacedRecord: replaced, evictedRecords: evicted)
+        return UpsertResult(committedRecord: incoming, replacedRecord: replaced, evictedRecords: evicted)
     }
 
     @discardableResult

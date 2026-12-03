@@ -1,4 +1,6 @@
 using Microsoft.Win32;
+using PastePlus.Core.Diagnostics;
+using PastePlus.Core.Settings;
 using PastePlus.Core.Storage;
 
 namespace PastePlus.App;
@@ -84,5 +86,38 @@ public sealed class AppPaths
         using var key = Registry.CurrentUser.CreateSubKey(FolderLocations.RegistryKey);
         if (value is null) key.DeleteValue(name, throwOnMissingValue: false);
         else key.SetValue(name, value, RegistryValueKind.String);
+    }
+}
+
+/// <summary>用户保存与导出目录（图片/下载、录屏），统一处理系统「下载」回落与提示文案。</summary>
+internal static class ExportPaths
+{
+    public static string SystemDownloads()
+    {
+        try
+        {
+            var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
+            if (!string.IsNullOrWhiteSpace(downloads)) return downloads;
+        }
+        catch (Exception error)
+        {
+            Log.Warn($"读取系统下载目录失败，改用默认路径：{error.Message}");
+        }
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+    }
+
+    public static string ResolveExportDirectory(AppSettings settings) =>
+        ExportDirectory.Resolve(settings.ExportDirectoryPath, SystemDownloads());
+
+    public static string ResolveRecordingDirectory(RecordingPreferences preferences) =>
+        ExportDirectory.Resolve(preferences.Directory, SystemDownloads());
+
+    public static string SavedNotice(string resolvedDirectory)
+    {
+        var downloads = SystemDownloads();
+        if (ExportDirectory.IsDefault(resolvedDirectory, downloads))
+            return L("已保存到下载文件夹", "Saved to Downloads");
+        var folder = ExportDirectory.DisplayFolderName(resolvedDirectory);
+        return L($"已保存到「{folder}」", $"Saved to \"{folder}\"");
     }
 }

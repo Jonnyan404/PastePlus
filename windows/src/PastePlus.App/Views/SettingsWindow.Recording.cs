@@ -3,14 +3,13 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using PastePlus.Core.Recording;
 using PastePlus.Core.Settings;
-using PastePlus.Native.Windowing;
 using static PastePlus.App.Views.PanelControls;
 
 namespace PastePlus.App.Views;
 
 /// <summary>
-/// 设置 › 录屏（mac SettingsPanelView 的 recording 分区）：录制参数、保存、画面叠加、声音、自动运镜。
-/// 录屏面板（截图工具条上的录屏按钮）读写的是同一份设置，两边改了都会记住。
+/// 设置 › 录屏（mac SettingsPanelView 的 recording 分区）：录制参数、画面叠加、声音、自动运镜。
+/// 保存位置已统一迁至「通用 › 文件保存」；录屏面板（截图工具条上的录屏按钮）读写同一份设置，两边改了都会记住。
 /// </summary>
 public sealed partial class SettingsWindow
 {
@@ -51,23 +50,6 @@ public sealed partial class SettingsWindow
         estimate.Margin = new Thickness(4, 0, 4, 0);
         page.Children.Add(parameters);
 
-        var directory = Label(DirectoryLabel(current.Directory), 11, _palette.TextMuted, FontWeights.Medium);
-        directory.TextTrimming = TextTrimming.CharacterEllipsis;
-        directory.MaxWidth = 220;
-        var change = ActionButton(L("更改…", "Change…"), accent: false, () =>
-        {
-            var start = _settings.Current.Recording.Directory is { Length: > 0 } saved ? saved : DownloadsFolder();
-            if (FolderDialog.Choose(Hwnd, L("选择录屏保存位置", "Choose Recording Save Folder"), start, L("保存到这里", "Save Here")) is not { } picked) return;
-            Save(r => r with { Directory = picked });
-            directory.Text = DirectoryLabel(picked);
-        });
-        var location = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        location.Children.Add(directory);
-        location.Children.Add(change);
-        page.Children.Add(Group(L("保存", "Output"), null,
-            Row(L("保存位置", "Save Folder"), L("不询问时录完直接保存到这里。", "Recordings save here directly when prompt is off."), location),
-            Row(L("每次询问保存位置", "Always Ask"), null, Toggle(current.AskOutputPath, on => Save(r => r with { AskOutputPath = on })))));
-
         page.Children.Add(Group(L("画面叠加", "Overlays"), null,
             Row(L("开始前倒计时", "Countdown Before Recording"), L("3、2、1 之后开始录制，倒计时不会录进视频。", "Counts 3-2-1 before capture starts; not included in the video."), Toggle(current.Countdown, on => Save(r => r with { Countdown = on }))),
             Row(L("显示光标", "Show Cursor"), null, Toggle(current.Cursor, on => Save(r => r with { Cursor = on }))),
@@ -96,19 +78,6 @@ public sealed partial class SettingsWindow
             intensityRow,
             sensitivityRow));
     }
-
-    private static string DownloadsFolder()
-    {
-        try
-        {
-            var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
-            if (!string.IsNullOrWhiteSpace(downloads)) return downloads;
-        }
-        catch { }
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-    }
-
-    private static string DirectoryLabel(string directory) => directory.Length > 0 ? directory : DownloadsFolder();
 
     /// <summary>下拉选择（mac 设置里的 Picker）：超过 4 个选项时代替分段选择；按钮上显示当前值。</summary>
     private Button Dropdown(string[] titles, int selected, Action<int> changed)

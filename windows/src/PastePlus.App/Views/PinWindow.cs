@@ -1,27 +1,41 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using PastePlus.Core.Diagnostics;
+using PastePlus.Core.Models;
 using PastePlus.Core.Presentation;
 using PastePlus.Core.Records;
+using PastePlus.Core.Services;
 using PastePlus.Core.Settings;
+using PastePlus.Native.Capture;
 using PastePlus.Native.Windowing;
 using Windows.Graphics;
 using Windows.System;
 using Windows.UI;
+using Windows.UI.Core;
 using static PastePlus.App.Views.PanelControls;
 
 namespace PastePlus.App.Views;
 
+/// <summary>钉图窗口依赖的应用服务：历史管理、保存目录设置、未关联 PNG 复制、加入拼图与系统通知。</summary>
+internal sealed record PinWindowServices(
+    HistoryService History,
+    SettingsService Settings,
+    Func<byte[], Task> CopyPng,
+    Func<byte[], Task> AddToCollage,
+    Action<string> Notice);
+
 /// <summary>
-/// 独立置顶钉图，支持拖动、滚轮缩放、双击原始尺寸及复制保存。
+/// 独立置顶钉图，支持拖动、滚轮缩放、双击原始尺寸及动态右键菜单（复制、下载、另存、OCR、收藏、收藏夹、删除）。
 /// 窗口是一块盖住所在屏幕工作区的透明宿主，图片在里面移动和缩放，窗口区域只留图片及阴影那一块（区域外的点击落到下层窗口）。
 /// 以前每一格缩放都要改窗口大小：WinUI 内容和窗口区域都比窗口晚一帧跟上，图片会先被裁、再错位一下，看起来一直在抖。
 /// </summary>
@@ -30,19 +44,22 @@ internal sealed class PinWindow : Window
     private readonly Grid _root = new();
     private readonly Grid _frame = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
     private readonly Grid _contentBox = new() { Margin = new Thickness(PinShadow.ShadowPad), Background = Palette.Brush(Color.FromArgb(0, 0, 0, 0)) };
+    private readonly Palette _palette;
+    private readonly PinWindowServices _services;
+    private readonly bool _isImage;
     private readonly ShadowLayer _normalShadow;
     private readonly ShadowLayer _elevatedShadow;
     private readonly Border _hoverBorder;
     private readonly Border _closeButton;
     private readonly FrameworkElement _view;
     private readonly double _cornerRadius;
-    private readonly Func<byte[], Task> _copy;
-    private readonly Action<string> _notice;
     private readonly int _width;
     private readonly int _height;
+    private Guid? _recordId;
     private byte[]? _png;
     private bool _working;
     private bool _hovering;
+    private bool _closed;
     private double _zoom = 1;
     private (int X, int Y)? _dragStart;
     private (double X, double Y) _dragCenter;
@@ -56,17 +73,31 @@ internal sealed class PinWindow : Window
     /// <summary>图片含主题色阴影外框当前所在的矩形（相对宿主客户区，物理像素）。</summary>
     private RectInt32 _shown;
     private readonly UiTimer _regionTimer;
+    private MenuFlyout? _activeMenu;
+    private GroupEditorView? _groupEditor;
+    private Grid? _groupEditorBackdrop;
     private readonly PastePlus.App.Services.LiveObjects.Token _live = PastePlus.App.Services.LiveObjects.Track("钉图");
     private nint Hwnd => Win32Interop.GetWindowFromWindowId(AppWindow.Id);
 
-    private PinWindow(FrameworkElement content, int width, int height, Palette palette, Func<byte[], Task> copy, Action<string> notice, byte[]? png = null, double cornerRadius = 0)
+    private PinWindow(
+        FrameworkElement content,
+        int width,
+        int height,
+        Palette palette,
+        PinWindowServices services,
+        bool isImage,
+        byte[]? png = null,
+        double cornerRadius = 0,
+        Guid? linkedRecordId = null)
     {
         _width = width;
         _height = height;
+        _palette = palette;
+        _services = services;
+        _isImage = isImage;
         _cornerRadius = double.IsFinite(cornerRadius) && cornerRadius > 0 ? cornerRadius : 0;
-        _copy = copy;
-        _notice = notice;
         _png = png;
+        _recordId = linkedRecordId;
         _root.RequestedTheme = palette.ElementTheme;
         ApplySystemControlTheme(_root, palette);
         _frame.Background = null;
@@ -132,10 +163,18 @@ internal sealed class PinWindow : Window
         // 触控板一次滚动会连发很多滚轮事件：累计到目标倍率，每帧最多改一次窗口大小。
         _zoomTimer = new UiTimer(DispatcherQueue, TimeSpan.FromMilliseconds(16), () => ApplyZoom(_targetZoom));
         // 内容比窗口区域晚一帧更新：移动 / 缩放时区域先取新旧两块的并集，等内容画好再收回到图片与阴影大小。
-        _regionTimer = new UiTimer(DispatcherQueue, TimeSpan.FromMilliseconds(80), () => SetRegion(_shown));
+        _regionTimer = new UiTimer(DispatcherQueue, TimeSpan.FromMilliseconds(80), () =>
+        {
+            if (_groupEditor is null && !_closed) SetRegion(_shown);
+        });
         // 关掉后立即放掉图片、阴影贴片和 PNG，并退订计时器，窗口才能被回收（见 UiTimer、WindowEvents）。
+        // 不订阅 HistoryService.Changed，右键时按需实时查库，确保关闭后零引用泄漏。
         this.WhenClosed(() =>
         {
+            _closed = true;
+            _activeMenu?.Hide();
+            _activeMenu = null;
+            CloseGroupEditor(restoreRegion: false);
             _zoomTimer.Dispose();
             _regionTimer.Dispose();
             if (_view is Image image) image.Source = null;
@@ -144,6 +183,7 @@ internal sealed class PinWindow : Window
             _elevatedShadow.Clear();
             _contentBox.Children.Clear();
             _frame.Children.Clear();
+            _root.Children.Clear();
             _png = null;
         });
 
@@ -151,6 +191,7 @@ internal sealed class PinWindow : Window
         _contentBox.PointerExited += (_, _) => { _hovering = false; UpdateInteractionVisuals(); };
         _contentBox.PointerPressed += (_, args) =>
         {
+            if (_groupEditor is not null) return;
             if (!args.GetCurrentPoint(_contentBox).Properties.IsLeftButtonPressed) return;
             _dragStart = WindowHelper.CursorPosition();
             _dragCenter = (_centerX, _centerY);
@@ -159,7 +200,7 @@ internal sealed class PinWindow : Window
         };
         _contentBox.PointerMoved += (_, _) =>
         {
-            if (_dragStart is not { } start) return;
+            if (_groupEditor is not null || _dragStart is not { } start) return;
             var cursor = WindowHelper.CursorPosition();
             _centerX = _dragCenter.X + cursor.X - start.X;
             _centerY = _dragCenter.Y + cursor.Y - start.Y;
@@ -169,44 +210,42 @@ internal sealed class PinWindow : Window
         _contentBox.PointerCaptureLost += (_, _) => EndDrag();
         _contentBox.PointerWheelChanged += (_, args) =>
         {
+            if (_groupEditor is not null) return;
             // mac：exp(delta × 0.012)；滚轮一格（120）放大约 10%。
             var delta = args.GetCurrentPoint(_contentBox).Properties.MouseWheelDelta;
             _targetZoom = Math.Clamp(_targetZoom * Math.Exp(delta / 120.0 * Math.Log(1.1)), MinimumZoom, MaximumZoom);
             if (!_zoomTimer.IsRunning) _zoomTimer.Start();
             args.Handled = true;
         };
-        _contentBox.DoubleTapped += (_, args) => { ApplyZoom(1); args.Handled = true; };
-        var menu = new MenuFlyout();
-        AddMenu(L("复制（Ctrl+C）", "Copy (Ctrl+C)"), Icons.Copy, () => _ = ActAsync(save: false));
-        AddMenu(L("保存 PNG（Ctrl+S）", "Save PNG (Ctrl+S)"), Icons.Download, () => _ = ActAsync(save: true));
-        AddMenu(L("恢复原始尺寸", "Actual Size"), Icons.Image, () => ApplyZoom(1));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        AddMenu(L("关闭钉图（Esc）", "Close Pin (Esc)"), Icons.Close, Close);
-        _contentBox.ContextFlyout = menu;
-        _root.PreviewKeyDown += async (_, args) =>
+        _contentBox.DoubleTapped += (_, args) =>
         {
-            var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-            if (args.Key == VirtualKey.Escape) { Close(); args.Handled = true; }
-            else if (ctrl && args.Key is VirtualKey.C or VirtualKey.S) { args.Handled = true; await ActAsync(args.Key == VirtualKey.S); }
+            if (_groupEditor is not null) return;
+            ApplyZoom(1);
+            args.Handled = true;
         };
-
-        void AddMenu(string title, string glyph, Action action)
-        {
-            var item = new MenuFlyoutItem { Text = title, Icon = new FontIcon { Glyph = glyph } };
-            item.Click += (_, _) => action();
-            menu.Items.Add(item);
-        }
+        // 动态右键菜单：按需查询历史实时状态，并设 ShouldConstrainToRootBounds = false 避免被 SetWindowRgn 裁切。
+        _contentBox.ContextRequested += (_, args) => ShowContextMenu(args);
+        _root.PreviewKeyDown += OnPreviewKeyDown;
     }
 
-    public static async Task<PinWindow> FromImageAsync(byte[] png, Palette palette, Func<byte[], Task> copy, Action<string> notice, double cornerRadius = 0)
+    public static async Task<PinWindow> FromImageAsync(
+        byte[] png,
+        Palette palette,
+        PinWindowServices services,
+        double cornerRadius = 0,
+        Guid? linkedRecordId = null)
     {
         if (!PngInfo.TryReadSize(png, out var width, out var height)) throw new InvalidDataException(L("无法读取钉图尺寸", "Unable to read pin image size"));
         var image = new Image { Source = await ImageRendering.LoadAsync(png), Stretch = Stretch.Fill };
-        return new PinWindow(image, width, height, palette, copy, notice, png, cornerRadius);
+        return new PinWindow(image, width, height, palette, services, isImage: true, png, cornerRadius, linkedRecordId);
     }
 
     /// <summary>文本与链接按 mac 的 340 内容宽、18/14 内边距渲染为卡片。</summary>
-    public static PinWindow FromText(string text, Palette palette, Func<byte[], Task> copy, Action<string> notice)
+    public static PinWindow FromText(
+        string text,
+        Palette palette,
+        PinWindowServices services,
+        Guid? linkedRecordId = null)
     {
         var label = new TextBlock
         {
@@ -223,7 +262,7 @@ internal sealed class PinWindow : Window
             Width = 376, Height = height, Padding = new Thickness(18, 14, 18, 14), CornerRadius = new CornerRadius(palette.CardCorner),
             Background = Palette.Brush(background), BorderBrush = Palette.Brush(palette.Border), BorderThickness = new Thickness(1), Child = label,
         };
-        return new PinWindow(card, 752, height * 2, palette, copy, notice, cornerRadius: palette.CardCorner);
+        return new PinWindow(card, 752, height * 2, palette, services, isImage: false, png: null, cornerRadius: palette.CardCorner, linkedRecordId: linkedRecordId);
     }
 
     /// <summary>
@@ -303,6 +342,7 @@ internal sealed class PinWindow : Window
             ? PinShadow.ClampCornerRadius(_cornerRadius, imgWidthDip, imgHeightDip)
             : Math.Min(3.0, Math.Min(imgWidthDip, imgHeightDip) * 0.5);
         _hoverBorder.CornerRadius = new CornerRadius(borderCorner);
+        if (_groupEditor is not null) return;
         if (exact || previous.Width == 0) { _regionTimer.Stop(); SetRegion(_shown); return; }
         var left = Math.Min(previous.X, _shown.X);
         var top = Math.Min(previous.Y, _shown.Y);
@@ -342,19 +382,436 @@ internal sealed class PinWindow : Window
         Layout(exact: true);
     }
 
-    private async Task ActAsync(bool save)
+    // ───────────── 右键菜单与键盘 ─────────────
+
+    private void ShowContextMenu(ContextRequestedEventArgs args)
     {
-        if (_working) return;
+        args.Handled = true;
+        if (_closed || _groupEditor is not null) return;
+        _activeMenu?.Hide();
+
+        // 必须设 ShouldConstrainToRootBounds = false：钉图窗口由 SetWindowRgn 裁切为图片大小，
+        // 只有独立弹出窗口才不会被裁切，级联子菜单（收藏到）也能完整显示。
+        var menu = new MenuFlyout { ShouldConstrainToRootBounds = false };
+        PopulateContextMenu(menu);
+        menu.Opening += (_, _) => _activeMenu = menu;
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activeMenu, menu)) _activeMenu = null;
+        };
+        _activeMenu = menu;
+        try
+        {
+            menu.ShowAt(_contentBox, args.TryGetPosition(_contentBox, out var pos)
+                ? new FlyoutShowOptions { Position = pos }
+                : new FlyoutShowOptions());
+        }
+        catch (Exception error)
+        {
+            Log.Error("打开钉图右键菜单失败", error);
+            if (ReferenceEquals(_activeMenu, menu)) _activeMenu = null;
+        }
+    }
+
+    private void PopulateContextMenu(MenuFlyout menu)
+    {
+        var liveRecord = FindLiveRecord();
+
+        // Group 1 — 内容操作
+        menu.Items.Add(MenuItem(L("复制（Ctrl+C）", "Copy (Ctrl+C)"), Icons.Copy, CopyAsync));
+        menu.Items.Add(MenuItem(L("下载", "Download"), Icons.Download, DownloadAsync));
+        menu.Items.Add(MenuItem(L("另存为 PNG…（Ctrl+S）", "Save As PNG… (Ctrl+S)"), Icons.Save, SaveAsAsync));
+        if (_isImage)
+        {
+            menu.Items.Add(MenuItem(L("识别文字", "Recognize Text (OCR)"), Icons.Ocr, RecognizeTextAsync));
+            menu.Items.Add(MenuItem(L("加入拼图", "Add to Collage"), Icons.Image, AddToCollageAsync));
+        }
+        if (liveRecord is { Kind: ClipboardKind.Link }
+            && Uri.TryCreate(liveRecord.UrlString, UriKind.Absolute, out var link)
+            && link.Scheme is "http" or "https")
+        {
+            menu.Items.Add(MenuItem(L("打开链接", "Open Link"), Icons.Globe, async () => await Launcher.LaunchUriAsync(link)));
+        }
+
+        // Group 2 — 历史管理（仅在仍关联有效历史记录时显示）
+        if (liveRecord is not null)
+        {
+            var groups = _services.History.Groups();
+            var membership = _services.History.GroupMembershipIndex();
+            var hadFolders = membership.TryGetValue(liveRecord.Id, out var folders) && folders.Count > 0;
+            var groupNames = groups.ToDictionary(g => g.Id, g => g.Group.Name);
+
+            menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(MenuItem(
+                (liveRecord.IsFavorite ? L("取消收藏", "Unstar") : L("收藏", "Star")) + Shortcut(_services.Settings.Current.FavoriteHotKey),
+                Icons.Favorite,
+                () => ToggleFavoriteAsync(liveRecord, hadFolders)));
+            menu.Items.Add(BuildAddToFolderSubMenu(
+                groups,
+                membership,
+                [liveRecord.Id],
+                (groupId, isMember) => _ = SetGroupMembershipAsync(liveRecord.Id, groupId, groupNames.GetValueOrDefault(groupId), isMember),
+                () => BeginNewGroup(liveRecord)));
+        }
+
+        // Group 3 — 视图控制
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(MenuItem(L("恢复原始尺寸", "Actual Size"), Icons.Image, () => ApplyZoom(1)));
+
+        // Group 4 — 删除 / 关闭
+        menu.Items.Add(new MenuFlyoutSeparator());
+        if (liveRecord is not null)
+        {
+            var delete = MenuItem(L("从历史中删除并关闭", "Delete from History & Close"), Icons.Delete, () => DeleteAndCloseAsync(liveRecord));
+            delete.Foreground = Palette.Brush(_palette.Danger);
+            menu.Items.Add(delete);
+        }
+        menu.Items.Add(MenuItem(L("关闭钉图（Esc）", "Close Pin (Esc)"), Icons.Close, Close));
+    }
+
+    private async void OnPreviewKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (_closed) return;
+        if (_groupEditor is { } editor)
+        {
+            if (editor.HandleKey(args.Key)) args.Handled = true;
+            return;
+        }
+        if (_activeMenu is not null)
+        {
+            if (args.Key == VirtualKey.Escape)
+            {
+                _activeMenu.Hide();
+                args.Handled = true;
+            }
+            return;
+        }
+
+        var ctrl = IsDown(VirtualKey.Control);
+        var alt = IsDown(VirtualKey.Menu);
+        var shift = IsDown(VirtualKey.Shift);
+        var win = IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows);
+        var modifiers = (ctrl ? HotKey.ModControl : 0) | (alt ? HotKey.ModAlt : 0) | (shift ? HotKey.ModShift : 0) | (win ? HotKey.ModWin : 0);
+
+        if (_services.Settings.Current.FavoriteHotKey.Matches((uint)args.Key, modifiers) && FindLiveRecord() is { } live)
+        {
+            args.Handled = true;
+            var membership = _services.History.GroupMembershipIndex();
+            var hadFolders = membership.TryGetValue(live.Id, out var folders) && folders.Count > 0;
+            await ToggleFavoriteAsync(live, hadFolders);
+            return;
+        }
+
+        if (args.Key == VirtualKey.Escape)
+        {
+            args.Handled = true;
+            Close();
+        }
+        else if (ctrl && !alt && !shift && !win && args.Key == VirtualKey.C)
+        {
+            args.Handled = true;
+            await CopyAsync();
+        }
+        else if (ctrl && !alt && !shift && !win && args.Key == VirtualKey.S)
+        {
+            args.Handled = true;
+            await SaveAsAsync();
+        }
+    }
+
+    private ClipboardRecord? FindLiveRecord()
+    {
+        if (_recordId is not { } id) return null;
+        try { return _services.History.FindRecord(id); }
+        catch (Exception error)
+        {
+            Log.Error("查询钉图关联历史记录失败", error);
+            return null;
+        }
+    }
+
+    private async Task<byte[]> EnsurePngAsync() =>
+        _png ??= await ImageRendering.PngAsync(_view, _width, _height);
+
+    private async Task CopyAsync()
+    {
+        if (_working || _closed) return;
         _working = true;
         try
         {
-            _png ??= await ImageRendering.PngAsync(_view, _width, _height);
-            if (save) { if (await ImageRendering.SaveAsAsync(_png, Hwnd)) _notice(L("钉图已保存。", "Pin saved.")); }
-            else await _copy(_png);
+            var live = FindLiveRecord();
+            if (live is not null)
+            {
+                try
+                {
+                    await _services.History.CopyAsync(live);
+                }
+                catch (FileNotFoundException) when (_isImage)
+                {
+                    await _services.CopyPng(await EnsurePngAsync());
+                }
+            }
+            else
+            {
+                await _services.CopyPng(await EnsurePngAsync());
+            }
+            _services.Notice(L("已复制到剪贴板。", "Copied to clipboard."));
         }
-        catch (Exception error) { Log.Error("导出钉图失败", error); _notice(L("无法导出钉图，请检查剪贴板和下载目录。", "Unable to export pin. Check the clipboard and downloads folder.")); }
+        catch (Exception error)
+        {
+            Log.Error("复制钉图失败", error);
+            _services.Notice(L("无法复制钉图，请检查剪贴板后重试。", "Unable to copy pin. Check the clipboard and try again."));
+        }
         finally { _working = false; }
     }
+
+    private async Task DownloadAsync()
+    {
+        if (_working || _closed) return;
+        _working = true;
+        try
+        {
+            var directory = ExportPaths.ResolveExportDirectory(_services.Settings.Current);
+            var live = FindLiveRecord();
+            if (live is not null)
+            {
+                try
+                {
+                    await Task.Run(() => ClipboardRecordExport.Save(live, _services.History.ImageFilePath(live), directory));
+                }
+                catch (FileNotFoundException) when (_isImage)
+                {
+                    var png = await EnsurePngAsync();
+                    await Task.Run(() => ClipboardRecordExport.SavePng(png, directory));
+                }
+            }
+            else
+            {
+                var png = await EnsurePngAsync();
+                await Task.Run(() => ClipboardRecordExport.SavePng(png, directory));
+            }
+            _services.Notice(ExportPaths.SavedNotice(directory) + L("。", "."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("下载钉图失败", error);
+            _services.Notice(L("无法保存钉图，请检查保存目录权限。", "Unable to save pin. Check the save folder permissions."));
+        }
+        finally { _working = false; }
+    }
+
+    private async Task SaveAsAsync()
+    {
+        if (_working || _closed) return;
+        _working = true;
+        try
+        {
+            var png = await EnsurePngAsync();
+            var initialDirectory = ExportPaths.ResolveExportDirectory(_services.Settings.Current);
+            if (await ImageRendering.SaveAsAsync(png, Hwnd, initialDirectory))
+                _services.Notice(L("钉图已保存。", "Pin saved."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("另存钉图失败", error);
+            _services.Notice(L("无法保存钉图，请检查保存目录后重试。", "Unable to save pin. Check the save folder and try again."));
+        }
+        finally { _working = false; }
+    }
+
+    private async Task RecognizeTextAsync()
+    {
+        if (_working || _closed || !_isImage) return;
+        _working = true;
+        try
+        {
+            var png = await EnsurePngAsync();
+            var recognized = (await PixelImages.RecognizeAsync(png)).Trim();
+            if (recognized.Length == 0)
+            {
+                _services.Notice(L("未识别到文字。", "No text recognized."));
+                return;
+            }
+            await _services.History.CopyTextAsync(recognized);
+            _services.Notice(L("已识别并复制文字。", "Text recognized and copied."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图识别文字失败", error);
+            _services.Notice(error.Message);
+        }
+        finally { _working = false; }
+    }
+
+    private async Task AddToCollageAsync()
+    {
+        if (_working || _closed || !_isImage) return;
+        _working = true;
+        try
+        {
+            var png = await EnsurePngAsync();
+            await _services.AddToCollage(png);
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图加入拼图失败", error);
+            _services.Notice(L("无法把图片加入拼图。", "Unable to add image to collage."));
+        }
+        finally { _working = false; }
+    }
+
+    private async Task ToggleFavoriteAsync(ClipboardRecord record, bool hadFolders)
+    {
+        try
+        {
+            await Task.Run(() => _services.History.ToggleFavorite(record));
+            if (_closed) return;
+            _services.Notice(record.IsFavorite
+                ? (hadFolders
+                    ? L("已取消收藏，并已从所属收藏夹移出。", "Unstarred and removed from folders.")
+                    : L("已取消收藏。", "Removed star."))
+                : L("已收藏。", "Starred."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图修改收藏失败", error);
+            _services.Notice(L("无法修改收藏，请检查磁盘空间和文件权限。", "Could not update star. Check disk space and permissions."));
+        }
+    }
+
+    private async Task SetGroupMembershipAsync(Guid recordId, Guid groupId, string? groupName, bool isMember)
+    {
+        try
+        {
+            await Task.Run(() => _services.History.SetGroupMembership([recordId], groupId, isMember));
+            if (_closed) return;
+            var name = string.IsNullOrWhiteSpace(groupName) ? L("收藏夹", "Folder") : groupName;
+            _services.Notice(isMember
+                ? L($"已收藏到「{name}」。", $"Added to \"{name}\".")
+                : L($"已移出「{name}」。", $"Removed from \"{name}\"."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图修改收藏夹成员失败", error);
+            _services.Notice(L("无法修改收藏夹，请检查磁盘空间和文件权限。", "Could not update folder. Check disk space and permissions."));
+        }
+    }
+
+    private void BeginNewGroup(ClipboardRecord record)
+    {
+        if (_closed) return;
+        _activeMenu?.Hide();
+        CloseGroupEditor(restoreRegion: false);
+
+        var groups = _services.History.Groups();
+        var defaultName = ClipboardGroupPalette.DefaultName(record);
+        var nextColor = ClipboardGroupPalette.NextColorIndex(groups.Select(g => g.Group));
+
+        // 钉图是 TransparentBackdrop 分层窗口：严禁使用 withScrim: true（会创建 RoundedShadow / DropShadow 产生深色伪影），
+        // 改为外包一层半透明纯色底板，同时把窗口区域暂时扩到整个工作区客户区，避免被 SetWindowRgn 裁切。
+        _groupEditor = new GroupEditorView(
+            _palette,
+            isNew: true,
+            defaultName,
+            nextColor,
+            initialCollects: false,
+            recordCount: 1,
+            (submittedName, submittedColor, submittedCollects) => _ = SaveNewGroupAsync(record.Id, submittedName, submittedColor, submittedCollects),
+            () => CloseGroupEditor(restoreRegion: true),
+            withScrim: false,
+            cardWidth: 340);
+        _groupEditor.Element.Tapped += (_, e) => e.Handled = true;
+
+        var backdrop = new Grid { Background = Palette.Brush(Color.FromArgb(71, 0, 0, 0)) };
+        backdrop.Tapped += (_, e) =>
+        {
+            e.Handled = true;
+            CloseGroupEditor(restoreRegion: true);
+        };
+        backdrop.Children.Add(_groupEditor.Element);
+        _groupEditorBackdrop = backdrop;
+
+        _regionTimer.Stop();
+        FloatingWindow.ClipToClient(this);
+        _root.Children.Add(backdrop);
+        Activate();
+        WindowHelper.BringToForeground(Hwnd);
+    }
+
+    private void CloseGroupEditor(bool restoreRegion)
+    {
+        if (_groupEditorBackdrop is not null)
+        {
+            _root.Children.Remove(_groupEditorBackdrop);
+            _groupEditorBackdrop = null;
+        }
+        _groupEditor = null;
+        if (restoreRegion && !_closed)
+        {
+            if (_shown.Width > 0) SetRegion(_shown);
+            _root.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private async Task SaveNewGroupAsync(Guid recordId, string name, int colorIndex, bool collects)
+    {
+        CloseGroupEditor(restoreRegion: true);
+        try
+        {
+            var created = await Task.Run(() => _services.History.CreateGroup(name, colorIndex, [recordId], startCollecting: collects));
+            if (_closed) return;
+            _services.Notice(collects
+                ? L($"已新建收藏夹「{created.Name}」并开始收集。", $"Created folder \"{created.Name}\" and started collecting.")
+                : L($"已收藏到「{created.Name}」。", $"Added to \"{created.Name}\"."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图新建收藏夹失败", error);
+            _services.Notice(L("无法保存收藏夹，请检查磁盘空间和文件权限。", "Could not save folder. Check disk space and permissions."));
+        }
+    }
+
+    private async Task DeleteAndCloseAsync(ClipboardRecord record)
+    {
+        if (_working || _closed) return;
+        _working = true;
+        try
+        {
+            await Task.Run(() => _services.History.Delete(record));
+            _recordId = null;
+            _services.Notice(L("已从历史中删除。", "Deleted from history."));
+            if (!_closed) Close();
+        }
+        catch (Exception error)
+        {
+            Log.Error("钉图删除历史记录失败", error);
+            _services.Notice(L("删除失败，请检查磁盘空间和文件权限。", "Delete failed. Check disk space and permissions."));
+        }
+        finally { _working = false; }
+    }
+
+    private static string Shortcut(HotKey hotKey) => hotKey.IsAssigned ? L($"（{hotKey}）", $" ({hotKey})") : "";
+
+    private static MenuFlyoutItem MenuItem(string text, string glyph, Action action)
+    {
+        var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } };
+        item.Click += (_, _) => action();
+        return item;
+    }
+
+    private static MenuFlyoutItem MenuItem(string text, string glyph, Func<Task> action)
+    {
+        var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } };
+        item.Click += async (_, _) =>
+        {
+            try { await action(); }
+            catch (Exception error) { Log.Error($"执行钉图菜单「{text}」失败", error); }
+        };
+        return item;
+    }
+
+    private static bool IsDown(VirtualKey key) =>
+        InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
 
     private sealed class ShadowLayer
     {

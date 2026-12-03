@@ -48,11 +48,11 @@ public sealed partial class SettingsWindow : Window
     // mac 的「权限」分区在 Windows 上没有对应（不需要辅助功能 / 屏幕录制授权），不设。
     private static readonly Section[] Sections =
     [
-        new("general", "通用", "General", "启动、语言、监听与软件更新。", "Startup, language, monitoring, and updates.", Icons.Settings, Rgb(0x0A84FF)),
+        new("general", "通用", "General", "启动、语言、监听、文件保存与软件更新。", "Startup, language, monitoring, file saving, and updates.", Icons.Settings, Rgb(0x0A84FF)),
         new("theme", "主题", "Appearance", "选择面板的配色。", "Choose panel appearance and colors.", Icons.Palette, Rgb(0xAF52DE)),
         new("screenshot", "截图", "Screenshot", "输出样式、标注与选区记忆。", "Output style, annotations, and region memory.", Icons.Image, Rgb(0x30B0C7)),
         new("storage", "历史与存储", "History & Storage", "控制历史记录的数量、容量与保留时间。", "Manage history limits, storage, and retention.", Icons.Storage, Rgb(0xFF9500)),
-        new("recording", "录屏", "Recording", "录制参数、保存位置、画面叠加、声音与自动运镜。", "Capture settings, output, overlays, audio, and auto-zoom.", Icons.Record, Rgb(0xFF3B30)),
+        new("recording", "录屏", "Recording", "录制参数、画面叠加、声音与自动运镜。", "Capture settings, overlays, audio, and auto-zoom.", Icons.Record, Rgb(0xFF3B30)),
         new("hotkeys", "快捷键", "Shortcuts", "全局与面板内的键盘快捷键。", "Global and in-panel keyboard shortcuts.", Icons.Keyboard, Rgb(0x30B0C7)),
         new("quick-actions", "快速操作", "Quick Actions", "为常用历史配置粘贴与下载快捷键。", "Configure direct paste, pin, and download shortcuts.", Icons.Paste, Rgb(0xFF9500)),
         new("diagnostics", "诊断", "Diagnostics", "导出运行日志，协助排查问题。", "Export diagnostic logs and send feedback.", Icons.Diagnostic, Rgb(0x34C759)),
@@ -412,6 +412,8 @@ public sealed partial class SettingsWindow : Window
             placement,
             todoPlacement));
 
+        page.Children.Add(BuildFileSavingGroup());
+
         var changelogRow = Row(
             L("更新日志", "Release Notes"),
             L($"查看 v{AppInfo.Version} 及历史版本的更新内容。", $"View release notes for v{AppInfo.Version} and earlier versions."),
@@ -552,6 +554,89 @@ public sealed partial class SettingsWindow : Window
             Row(L("自动检查更新", "Auto-Check Updates"), L("每小时检查一次，发现新版本时发送系统通知。", "Checks hourly and sends a notification when a new version is available."), autoCheck),
             installRow,
             changelogRow));
+    }
+
+    /// <summary>通用 › 文件保存：统一管理图片/下载保存位置与录屏保存位置（从「录屏」迁入）。</summary>
+    private StackPanel BuildFileSavingGroup()
+    {
+        var current = _settings.Current;
+
+        StackPanel FolderPickerControl(
+            string initialPath,
+            string pickerTitle,
+            Func<string> currentPath,
+            Action<string> applyPath)
+        {
+            var pathLabel = Label("", 11, _palette.TextMuted, FontWeights.Medium);
+            pathLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+            pathLabel.MaxWidth = 176;
+            pathLabel.VerticalAlignment = VerticalAlignment.Center;
+
+            Border resetButton = null!;
+            void Refresh(string configured)
+            {
+                var custom = !string.IsNullOrWhiteSpace(configured);
+                pathLabel.Text = custom ? configured : L("默认（下载）", "Default (Downloads)");
+                ToolTipService.SetToolTip(pathLabel, custom ? configured : ExportPaths.SystemDownloads());
+                resetButton.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            resetButton = IconButton(_palette, Icons.Refresh, L("恢复默认（下载）", "Reset to Default (Downloads)"), () =>
+            {
+                applyPath("");
+                Refresh("");
+            });
+            AutomationProperties.SetName(resetButton, L("恢复默认（下载）", "Reset to Default (Downloads)"));
+
+            var changeButton = ActionButton(L("更改…", "Change…"), accent: false, () =>
+            {
+                try
+                {
+                    var start = currentPath() is { Length: > 0 } saved ? saved : ExportPaths.SystemDownloads();
+                    if (FolderDialog.Choose(Hwnd, pickerTitle, start, L("保存到这里", "Save Here")) is not { } picked) return;
+                    applyPath(picked);
+                    Refresh(picked);
+                }
+                catch (Exception error)
+                {
+                    Log.Error("选择保存位置失败", error);
+                    MessageBoxes.Error(Hwnd, "PastePlus", L($"无法打开文件夹选择框：{error.Message}", $"Unable to open folder picker: {error.Message}"));
+                }
+            });
+
+            Refresh(initialPath);
+            var control = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            control.Children.Add(pathLabel);
+            control.Children.Add(changeButton);
+            control.Children.Add(resetButton);
+            return control;
+        }
+
+        var exportControl = FolderPickerControl(
+            current.ExportDirectoryPath,
+            L("选择图片与下载保存位置", "Choose Images & Downloads Folder"),
+            () => _settings.Current.ExportDirectoryPath,
+            path => _settings.Update(s => s with { ExportDirectoryPath = path }));
+
+        var recordingControl = FolderPickerControl(
+            current.Recording.Directory,
+            L("选择录屏保存位置", "Choose Recording Save Folder"),
+            () => _settings.Current.Recording.Directory,
+            path => _settings.Update(s => s with { Recording = s.Recording with { Directory = path } }));
+
+        return Group(L("文件保存", "File Saving"), null,
+            Row(
+                L("图片与下载位置", "Images & Downloads"),
+                L("用于截图保存、钉图保存、历史下载、拼图与二维码导出。", "Used for screenshots, pinned images, downloads, collages, and QR exports."),
+                exportControl),
+            Row(
+                L("录屏保存位置", "Recording Save Location"),
+                L("不询问时录完直接保存到这里；询问时也会默认打开此目录。", "Recordings save here when prompt is off, and Save As opens here."),
+                recordingControl),
+            Row(
+                L("录屏每次询问保存位置", "Always Ask for Recordings"),
+                null,
+                Toggle(current.Recording.AskOutputPath, on => _settings.Update(s => s with { Recording = s.Recording with { AskOutputPath = on } }))));
     }
 
     private void BuildTheme(StackPanel page)

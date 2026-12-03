@@ -1184,7 +1184,8 @@ internal sealed partial class ScreenshotWindow
             if (_closing) return;
             if (action == "save")
             {
-                if (!await ImageRendering.SaveAsAsync(png, Win32Interop.GetWindowFromWindowId(AppWindow.Id))) return;
+                var initialDirectory = ExportPaths.ResolveExportDirectory(_settings.Current);
+                if (!await ImageRendering.SaveAsAsync(png, Win32Interop.GetWindowFromWindowId(AppWindow.Id), initialDirectory)) return;
             }
             else if (action == "pin") await _pin(png, _outputRadius);
             else await _copy(png);

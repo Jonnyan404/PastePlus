@@ -300,9 +300,10 @@ internal sealed class RecordingWindow : Window
             _label.Text = L("正在保存…", "Saving…");
             var extension = recording.Options.Gif ? "gif" : "mp4";
             string destination;
+            var directory = ExportPaths.ResolveRecordingDirectory(_preferences);
             if (_preferences.AskOutputPath)
             {
-                if (SaveFileDialog.Choose(Win32Interop.GetWindowFromWindowId(AppWindow.Id), extension, L("保存录屏", "Save Recording")) is not { } chosen)
+                if (SaveFileDialog.Choose(Win32Interop.GetWindowFromWindowId(AppWindow.Id), extension, L("保存录屏", "Save Recording"), directory) is not { } chosen)
                 {
                     ShowRetry(L("未保存 · 点“保存”重新选择位置", "Not saved · Click Save to choose a location"));
                     return;
@@ -311,8 +312,6 @@ internal sealed class RecordingWindow : Window
             }
             else
             {
-                var directory = _preferences.Directory.Length > 0 ? _preferences.Directory : DefaultDownloadsDirectory();
-                Directory.CreateDirectory(directory);
                 destination = Path.Combine(Path.GetFullPath(directory), $"PastePlus-{DateTime.Now:yyyyMMdd-HHmmss}.{extension}");
                 if (File.Exists(destination)) destination = Path.Combine(Path.GetFullPath(directory), $"PastePlus-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.{extension}");
             }
@@ -371,20 +370,6 @@ internal sealed class RecordingWindow : Window
         {
             Log.Error("清理录屏临时文件失败", error);
         }
-    }
-
-    private static string DefaultDownloadsDirectory()
-    {
-        try
-        {
-            var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
-            if (!string.IsNullOrWhiteSpace(downloads)) return downloads;
-        }
-        catch (Exception error)
-        {
-            Log.Warn($"读取系统下载目录失败，改用默认路径：{error.Message}");
-        }
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     }
 
     /// <summary>进度环和“已录 / 上限”时间（mac formatClock：一分钟内写 3s，之后写 1:05）。</summary>

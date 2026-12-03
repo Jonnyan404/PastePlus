@@ -60,18 +60,9 @@ internal static class ImageRendering
         return bitmap;
     }
 
-    public static async Task SaveAsync(byte[] png)
+    public static async Task<bool> SaveAsAsync(byte[] png, nint owner, string? initialDirectory = null)
     {
-        var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
-        Directory.CreateDirectory(downloads);
-        var path = System.IO.Path.Combine(downloads, $"PastePlus-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.png");
-        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true);
-        await file.WriteAsync(png);
-    }
-
-    public static async Task<bool> SaveAsAsync(byte[] png, nint owner)
-    {
-        var path = Native.Windowing.SaveFileDialog.Choose(owner, "png", L("保存图片", "Save Image"));
+        var path = Native.Windowing.SaveFileDialog.Choose(owner, "png", L("保存图片", "Save Image"), initialDirectory);
         if (path is null) return false;
         var directory = Path.GetDirectoryName(path);
         if (string.IsNullOrEmpty(directory)) directory = Path.GetTempPath();

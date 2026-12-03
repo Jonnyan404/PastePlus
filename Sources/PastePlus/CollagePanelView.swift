@@ -1065,6 +1065,9 @@ struct CollagePanelView: View {
         panel.nameFieldStringValue = defaultExportFileName()
         panel.title = L("导出拼图", "Export Collage")
         panel.message = L("将拼图保存为 PNG（\(exportPixelLabel)）", "Save collage as PNG (\(exportPixelLabel))")
+        panel.directoryURL = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: appState.settings.exportDirectoryPath
+        )
         guard panel.runModal() == .OK, let url = panel.url else {
             return
         }

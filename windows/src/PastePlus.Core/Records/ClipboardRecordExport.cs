@@ -40,6 +40,36 @@ public static class ClipboardRecordExport
         }
     }
 
+    /// <summary>直接导出原始 PNG 字节（用于未关联历史记录的钉图），不覆盖已有文件。</summary>
+    public static string SavePng(byte[] png, string directory, DateTimeOffset? now = null)
+    {
+        ArgumentNullException.ThrowIfNull(png);
+        if (png.Length == 0) throw new ArgumentException(L("图片内容为空", "Image content is empty"), nameof(png));
+        Directory.CreateDirectory(directory);
+        var temporary = Path.Combine(directory, $".PastePlus-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllBytes(temporary, png);
+            var stamp = (now ?? DateTimeOffset.Now).ToLocalTime().ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            for (var suffix = 0; ; suffix++)
+            {
+                var name = $"PastePlus-{stamp}" + (suffix == 0 ? "" : $"-{suffix}") + ".png";
+                var destination = Path.Combine(directory, name);
+                try
+                {
+                    File.Move(temporary, destination, overwrite: false);
+                    return destination;
+                }
+                catch (IOException) when (File.Exists(destination)) { }
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     private static string SaveFiles(ClipboardRecord record, string directory)
     {
         var sources = record.FilePaths;

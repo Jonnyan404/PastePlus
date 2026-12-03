@@ -170,4 +170,32 @@ public class SettingsCodecTests
         Assert.Equal(140, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":"bad"}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
         Assert.Equal(140, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":null}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
     }
+
+    [Fact]
+    public void ExportDirectoryPathRoundTripsAndPreservesLegacyRecordingSaveSettings()
+    {
+        // 旧版 JSON 缺少 exportDirectoryPath 时回落为空字符串，原有录屏保存设置原样保留。
+        var legacy = SettingsCodec.Decode(SettingsCodec.Parse(Encoding.UTF8.GetBytes(
+            """{"screenRecordSettings":{"outputDirectoryPath":"D:\\Videos\\Clips","askOutputPathEveryTime":false}}""")));
+        Assert.Equal("", legacy.ExportDirectoryPath);
+        Assert.Equal(@"D:\Videos\Clips", legacy.Recording.Directory);
+        Assert.False(legacy.Recording.AskOutputPath);
+
+        // 非法类型 / null / 空白均回落为空字符串。
+        Assert.Equal("", SettingsCodec.Decode(SettingsCodec.Parse("""{"exportDirectoryPath":123}"""u8.ToArray())).ExportDirectoryPath);
+        Assert.Equal("", SettingsCodec.Decode(SettingsCodec.Parse("""{"exportDirectoryPath":null}"""u8.ToArray())).ExportDirectoryPath);
+        Assert.Equal("", SettingsCodec.Decode(SettingsCodec.Parse("""{"exportDirectoryPath":"   "}"""u8.ToArray())).ExportDirectoryPath);
+
+        // 正常往返并去掉首尾空白，同时不破坏相邻字段与录屏设置。
+        var updated = legacy with { ExportDirectoryPath = @"  D:\Exports\PastePlus  " };
+        var encoded = SettingsCodec.Parse(SettingsCodec.Encode(updated));
+        Assert.Equal(@"D:\Exports\PastePlus", encoded["exportDirectoryPath"]!.GetValue<string>());
+        Assert.Equal(@"D:\Videos\Clips", encoded["screenRecordSettings"]!["outputDirectoryPath"]!.GetValue<string>());
+        Assert.False(encoded["screenRecordSettings"]!["askOutputPathEveryTime"]!.GetValue<bool>());
+
+        var decoded = SettingsCodec.Decode(encoded);
+        Assert.Equal(@"D:\Exports\PastePlus", decoded.ExportDirectoryPath);
+        Assert.Equal(@"D:\Videos\Clips", decoded.Recording.Directory);
+        Assert.False(decoded.Recording.AskOutputPath);
+    }
 }

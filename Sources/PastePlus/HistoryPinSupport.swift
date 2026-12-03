@@ -22,12 +22,14 @@ enum HistoryPinSupport {
             image: prepared.image,
             displaySize: prepared.displaySize,
             anchorCenter: anchor,
-            preferredScreen: screen
+            preferredScreen: screen,
+            recordID: record.id,
+            isImageContent: prepared.isImage
         )
     }
 
     @MainActor
-    static func prepare(_ record: ClipboardRecord) -> (image: NSImage, displaySize: NSSize)? {
+    static func prepare(_ record: ClipboardRecord) -> (image: NSImage, displaySize: NSSize, isImage: Bool)? {
         switch record.kind {
         case .image:
             // 一次性的大图解码不进共享缓存：一张 1600px 图约 10 MiB，
@@ -37,24 +39,26 @@ enum HistoryPinSupport {
                 return nil
             }
             let display = clampedDisplaySize(image.size, maxWidth: 520, maxHeight: 720)
-            return (image, display)
+            return (image, display, true)
 
         case .file:
             // A single image file pins as the picture itself; everything else as a name card.
             let paths = record.filePaths
             if paths.count == 1,
                let image = ImagePreviewCache.transientPreview(at: paths[0], maxPixelSize: 1600) {
-                return (image, clampedDisplaySize(image.size, maxWidth: 520, maxHeight: 720))
+                return (image, clampedDisplaySize(image.size, maxWidth: 520, maxHeight: 720), true)
             }
             let names = paths.map { ($0 as NSString).lastPathComponent }.joined(separator: "\n")
             guard !names.isEmpty else { return nil }
-            return renderTextCard(names)
+            guard let card = renderTextCard(names) else { return nil }
+            return (card.image, card.displaySize, false)
 
         case .text, .link:
             let text = (record.text ?? record.preview)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
-            return renderTextCard(text)
+            guard let card = renderTextCard(text) else { return nil }
+            return (card.image, card.displaySize, false)
         }
     }
 

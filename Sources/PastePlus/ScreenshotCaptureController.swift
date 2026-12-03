@@ -732,11 +732,42 @@ final class ScreenshotCaptureController: ObservableObject {
                 ?? NSScreen.screens.first(where: {
                     NSPointInRect(NSEvent.mouseLocation, $0.frame)
                 })
-            guard ScreenshotPinBoard.shared.pin(
+            guard ScreenshotPinBoard.shared.canPin(
                 image: image,
                 displaySize: displaySize,
                 anchorCenter: anchor,
                 preferredScreen: screen
+            ) else {
+                self.phase = .annotating
+                self.statusMessage = L("贴图数量或内存预算已达上限，请先关闭旧贴图。", "Pin count or memory limit reached. Close an older pin first.")
+                return
+            }
+
+            // 钉图主动写入历史库，不改写系统剪贴板；超预算或只读状态时降级为未关联钉图，不阻断贴图。
+            let persistedRecord: ClipboardRecord?
+            if let appState = self.appState {
+                persistedRecord = await appState.insertClipboardPayload(
+                    .image(data: data, fileExtension: "png"),
+                    sourceApplicationName: "PastePlus",
+                    sourceApplicationBundleIdentifier: Bundle.main.bundleIdentifier
+                )
+                if persistedRecord == nil {
+                    DiagnosticLogger.warn(.screenshot, "pin history ingest skipped")
+                }
+            } else {
+                persistedRecord = nil
+            }
+            guard !Task.isCancelled,
+                  self.captureSessionID == sessionID else { return }
+
+            guard ScreenshotPinBoard.shared.pin(
+                image: image,
+                displaySize: displaySize,
+                anchorCenter: anchor,
+                preferredScreen: screen,
+                recordID: persistedRecord?.id,
+                isImageContent: true,
+                fallbackPNGData: persistedRecord == nil ? data : nil
             ) else {
                 self.phase = .annotating
                 self.statusMessage = L("贴图数量或内存预算已达上限，请先关闭旧贴图。", "Pin count or memory limit reached. Close an older pin first.")
@@ -766,6 +797,9 @@ final class ScreenshotCaptureController: ObservableObject {
             pathExtension: "png"
         )
         savePanel.message = L("将截图保存为 PNG", "Save screenshot as PNG")
+        savePanel.directoryURL = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: appState?.settings.exportDirectoryPath ?? ""
+        )
         savePanel.begin { [weak self] response in
             guard let self, self.activeSavePanel === savePanel else { return }
             self.activeSavePanel = nil

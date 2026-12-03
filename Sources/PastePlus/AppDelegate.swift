@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyLanguageSetting()
 
         clipboardCoordinator.configure(appState: appState)
+        ScreenshotPinBoard.shared.configure(appState: appState)
         if integrations.clipboardMonitor {
             clipboardCoordinator.start()
         }
@@ -452,15 +453,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.menuBarDropdown?.hide()
                     self.historyPanel?.hide(reason: "quickAction")
                 case .download:
-                    let directory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+                    let configuredPath = self.appState.settings.exportDirectoryPath
                     do {
                         let destination = try await Task.detached(priority: .userInitiated) {
-                            try ClipboardRecordExport.save(record, to: directory)
+                            try ClipboardRecordExport.save(record, configuredPath: configuredPath)
                         }.value
+                        let folderName = destination.deletingLastPathComponent().lastPathComponent
                         self.appState.permissionMessage = L(
-                            "已保存到下载文件夹：\(destination.lastPathComponent)",
-                            "Saved to Downloads: \(destination.lastPathComponent)"
+                            "已保存到「\(folderName)」：\(destination.lastPathComponent)",
+                            "Saved to \(folderName): \(destination.lastPathComponent)"
                         )
                     } catch {
                         self.appState.permissionMessage = L(

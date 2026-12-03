@@ -29,6 +29,17 @@ enum ScreenshotOCRError: LocalizedError {
 
 @MainActor
 enum ScreenshotOCRService {
+    static var isSupported: Bool {
+        ImageAnalyzer.isSupported
+    }
+
+    static var defaultPreferredLocales: [String] {
+        var values = ["en-US", "zh-Hans"]
+        values.append(contentsOf: Locale.preferredLanguages)
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }
+    }
+
     static func recognize(_ image: CGImage, preferredLocales: [String]) async throws -> ScreenshotOCRResult {
         guard ImageAnalyzer.isSupported else {
             throw ScreenshotOCRError.unsupported

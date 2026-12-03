@@ -12,6 +12,7 @@
 - 删除确认框按用户要求放在面板内（与 mac 0.18.12 一致），未使用 DESIGN 第 8 节原先的 `ContentDialog`；确认按钮写「删除」，条数显示在说明里。设置里的「清空历史」也用同一确认框，mac 用系统 NSAlert。
 - 「发送反馈」不能像 mac 用 Mail 自动附带日志：mailto 不支持附件，改为同时打开日志文件夹，由用户拖入。
 - 托盘面板 360×440，比 mac 菜单栏面板宽；左右键在文本 / 收藏 / 待办 / 二维码标签里仍切换标签（Windows 已有习惯），图片网格里移动选择。
+- 钉图反馈提示：mac 在钉图窗口内显示轻量自动消失 HUD 胶囊，Windows 沿用系统通知（`Notifier`），同时钉图菜单额外保留与 Windows 历史卡片一致的「加入拼图」入口，且新建收藏夹浮层通过临时放开 `SetWindowRgn` 客户区并包一层纯色半透明底板显示（不在 `TransparentBackdrop` 上使用 `RoundedShadow`）。
 
 
 ## 2. 后续计划
@@ -34,6 +35,11 @@
 5. **0.10.0 对齐与性能（已发布，2026-11-19）**：见“当前进度”第一段；剩余差距（设计软件私有剪贴板格式、晾衣架拖出文件载荷、跨屏选区、拼图 / 钉图实时换主题、HDR）在 PARITY.md。
 6. **截图贴图清晰度（已合并 main，2026-11-20）**：`fix/windows-pin-image-clarity` 已补原始像素显示与定向检查；待做 x64 打包、Windows PNG 编解码检查与 Win11 1080p 实机对比，尚未发布。
 7. **截图复制入历史（已合并 main，2026-11-20）**：`fix/windows-screenshot-history` 待完成 x64 打包；Windows 上分别检查普通截图 / 标注截图 / 长截图复制后进入晾衣架，重复复制不产生多条记录。打包与运行验证完成后再决定合并和发布。
+8. **文件保存位置、截图钉图入历史与钉图动态右键菜单（分支 `feat/pin-history-and-save-dir`）**：
+   - 新增共享设置键 `exportDirectoryPath`（空值回落系统「下载」文件夹，不可写或无效路径自动回落），在「设置 › 通用 › 文件保存」统一管理「图片与下载位置」「录屏保存位置」「录屏每次询问保存位置」，从「录屏」分区迁出「保存」分组；接入截图/长截图保存、钉图下载/另存、历史下载、快速操作下载、拼图/二维码导出、OCR 保存 TXT 以及录屏「每次询问」默认目录。
+   - 截图与长截图钉图直接调用 `HistoryService.IngestImageAsync` 写入历史（不覆盖系统剪贴板、暂停监听仍入库、遵循收集模式、超预算降级为未关联钉图），`HistoryStore.Upsert` 返回规范记录、`FindById` 按主键实时查询，并将 `recordId` 关联到所有钉图入口（截图钉图 + 历史/托盘/收藏夹/快速操作钉图）。
+   - `PinWindow` 改为动态 `ContextRequested` + `ShouldConstrainToRootBounds = false` 菜单（避免 `SetWindowRgn` 裁切），支持复制原记录、下载、另存为 PNG、一键 OCR 识别并复制、加入拼图、打开链接、实时收藏/取消收藏、收藏到（含免裁切的新建收藏夹浮层）、恢复原始尺寸、从历史中删除并关闭与关闭钉图。
+   - **验证状态**：macOS 上 `dotnet test windows/tests/PastePlus.Tests` 与 `bash windows/scripts/check-on-mac.sh`（解决方案 + MediaChecks 编译）通过；Windows x64 打包及实机交互（含 `SetWindowRgn` 下菜单弹出、新建收藏夹遮罩与 OCR）记为待验收。
 
 界面规格（字号、间距、圆角、配色、动效、交互、文案和取舍原则）整理在 [DESIGN.md](DESIGN.md)，数值来自 mac Swift 源码；
 两者不一致时以 mac 源码为准并修正 DESIGN.md。文末有 Swift ↔ C# 文件对照。

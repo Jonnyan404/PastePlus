@@ -359,6 +359,24 @@ public final class SQLiteDatabaseStore: @unchecked Sendable {
         )
     }
 
+    public struct RecordUpsertResult: Equatable, Sendable {
+        /// Canonical record persisted in SQLite (reuses `existing.id` and `favoritedAt` on dedup).
+        public var record: ClipboardRecord
+        /// Non-nil when the upserted record survived budget enforcement in the same transaction.
+        public var persistedRecord: ClipboardRecord?
+        public var cleanup: HistoryCleanupPreview
+
+        public init(
+            record: ClipboardRecord,
+            persistedRecord: ClipboardRecord?,
+            cleanup: HistoryCleanupPreview
+        ) {
+            self.record = record
+            self.persistedRecord = persistedRecord
+            self.cleanup = cleanup
+        }
+    }
+
     @discardableResult
     /// - Parameter groupID: 收集模式下要加入的分组。和入库、预算清理在同一个事务里，
     ///   成员关系先写入，新记录因此受分组保护，不会被同一次清理删掉。
@@ -367,6 +385,16 @@ public final class SQLiteDatabaseStore: @unchecked Sendable {
         limits: ClipboardHistoryLimits,
         addingToGroup groupID: UUID? = nil
     ) throws -> HistoryCleanupPreview {
+        try upsertRecordReturningResult(record, limits: limits, addingToGroup: groupID).cleanup
+    }
+
+    @discardableResult
+    /// 与 `upsertRecord` 相同，但一并返回去重后的规范记录，便于贴图等调用方绑定真实 `id`。
+    public func upsertRecordReturningResult(
+        _ record: ClipboardRecord,
+        limits: ClipboardHistoryLimits,
+        addingToGroup groupID: UUID? = nil
+    ) throws -> RecordUpsertResult {
         try requireOpen()
         let limits = try limits.validated()
         let existing = try fetchRecordByHash(record.contentHash)
@@ -396,7 +424,22 @@ public final class SQLiteDatabaseStore: @unchecked Sendable {
         var removed = cleanupPlan.preview
         removed.revision = try currentChangeCount()
         try maybeBackup()
-        return removed
+        let survived = !cleanupPlan.ids.contains(id.uuidString)
+        return RecordUpsertResult(
+            record: incoming,
+            persistedRecord: survived ? incoming : nil,
+            cleanup: removed
+        )
+    }
+
+    /// 按主键读取单条记录（不受历史面板当前分页或筛选窗口限制）。
+    public func fetchRecord(id: UUID) throws -> ClipboardRecord? {
+        try requireOpen()
+        let rows = try fetchRecordRows(
+            "SELECT id,kind,preview,text,url_string,image_path,source_name,source_bundle,content_hash,created_at,last_used_at,text_bytes,image_bytes,search_text,favorited_at FROM clipboard_records WHERE id = ? LIMIT 1",
+            bindings: [.text(id.uuidString)]
+        )
+        return rows.first?.record
     }
 
     public func updateLastUsed(id: UUID, date: Date) throws {

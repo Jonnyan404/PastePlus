@@ -73,6 +73,38 @@ public sealed class HistoryStoreTests : IDisposable
     }
 
     [Fact]
+    public void UpsertReturnsCanonicalRecordAndFindByIdTracksLifecycle()
+    {
+        var first = Text("pin-dedup");
+        var inserted = _store.Upsert(first, ClipboardHistoryLimits.Default);
+        Assert.NotNull(inserted);
+        Assert.Equal(first.Id, inserted!.Id);
+        Assert.False(inserted.IsFavorite);
+        Assert.Equal(inserted, _store.FindById(first.Id));
+        Assert.Null(_store.FindById(Guid.NewGuid()));
+
+        var starredAt = _clock.GetUtcNow();
+        _store.SetFavorite(first.Id, starredAt);
+        var group = new ClipboardGroup { Id = Guid.NewGuid(), Name = "工作", ColorIndex = 0, CreatedAt = starredAt, UpdatedAt = starredAt };
+        _store.CreateGroup(group, [first.Id]);
+
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        var duplicate = Text("pin-dedup");
+        Assert.NotEqual(first.Id, duplicate.Id);
+
+        var canonical = _store.Upsert(duplicate, ClipboardHistoryLimits.Default);
+        Assert.NotNull(canonical);
+        Assert.Equal(first.Id, canonical!.Id);
+        Assert.True(canonical.IsFavorite);
+        Assert.Equal(_clock.GetUtcNow(), canonical.CreatedAt);
+        Assert.Equal(canonical, _store.FindById(first.Id));
+        Assert.Null(_store.FindById(duplicate.Id));
+
+        _store.Delete(first.Id);
+        Assert.Null(_store.FindById(first.Id));
+    }
+
+    [Fact]
     public void FiltersByKind()
     {
         _store.Upsert(Text("plain"), ClipboardHistoryLimits.Default);

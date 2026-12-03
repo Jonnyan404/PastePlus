@@ -168,7 +168,7 @@ internal sealed partial class ScreenshotWindow
         panel.Children.Add(Row(c, L("镜头", "Zoom"), intensity.Element));
         panel.Children.Add(Row(c, L("灵敏度", "Sens."), sensitivity.Element));
 
-        // 保存位置：mac 放在设置窗口里，Windows 设置里没有录屏分区，放在这里。
+        // 保存位置：与「设置 › 通用 › 文件保存」共享同一份 RecordingPreferences.Directory。
         var directory = c.Text(DisplayDirectory(), 10, c.LabelMuted, semibold: false);
         directory.TextTrimming = TextTrimming.CharacterEllipsis;
         directory.MaxWidth = 150;
@@ -220,17 +220,8 @@ internal sealed partial class ScreenshotWindow
         return panel;
     }
 
-    private string DirectoryOrDownloads()
-    {
-        if (_recordDraft.Directory.Length > 0) return _recordDraft.Directory;
-        try
-        {
-            var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
-            if (!string.IsNullOrWhiteSpace(downloads)) return downloads;
-        }
-        catch { }
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-    }
+    private string DirectoryOrDownloads() =>
+        _recordDraft.Directory.Length > 0 ? _recordDraft.Directory : ExportPaths.SystemDownloads();
 
     private string DisplayDirectory() => L("保存到 ", "Save to ") + DirectoryOrDownloads();
 

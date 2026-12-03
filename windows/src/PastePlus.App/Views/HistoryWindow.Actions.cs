@@ -32,15 +32,15 @@ public sealed partial class HistoryWindow
         if (Selected is not { } record) return;
         try
         {
-            var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
-            await Task.Run(() => ClipboardRecordExport.Save(record, _history.ImageFilePath(record), downloads));
+            var directory = ExportPaths.ResolveExportDirectory(_settings.Current);
+            await Task.Run(() => ClipboardRecordExport.Save(record, _history.ImageFilePath(record), directory));
             if (_destroying) return;
-            ShowBanner(L("已保存到下载文件夹", "Saved to Downloads"), Icons.Download, _palette.Success);
+            ShowBanner(ExportPaths.SavedNotice(directory), Icons.Download, _palette.Success);
         }
         catch (Exception error)
         {
             Log.Error("下载记录失败", error);
-            if (!_destroying) ShowBanner(L("无法保存记录，请检查文件和下载目录。", "Could not save item. Check the file and Downloads folder."), Icons.Warning, _palette.Danger);
+            if (!_destroying) ShowBanner(L("无法保存记录，请检查文件和保存目录。", "Could not save item. Check the file and save folder."), Icons.Warning, _palette.Danger);
         }
     }
 }

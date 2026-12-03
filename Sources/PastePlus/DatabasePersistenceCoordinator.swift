@@ -221,7 +221,7 @@ final class DatabasePersistenceCoordinator: @unchecked Sendable {
         limits: ClipboardHistoryLimits,
         currentRecords: [ClipboardRecord],
         addingToGroup groupID: UUID? = nil
-    ) async throws -> HistoryCleanupPreview {
+    ) async throws -> SQLiteDatabaseStore.RecordUpsertResult {
         try await onQueue { [self] in
             guard let backend else { throw SQLiteDatabaseError.openFailed(L("持久化尚未初始化", "Persistence is not initialized")) }
             switch backend {
@@ -230,7 +230,10 @@ final class DatabasePersistenceCoordinator: @unchecked Sendable {
                 if let path = record.imagePath {
                     stored.imagePath = normalizeManagedPath(path, under: AppPaths.imagesDirectory)
                 }
-                return try store.upsertRecord(stored, limits: limits, addingToGroup: groupID)
+                var result = try store.upsertRecordReturningResult(stored, limits: limits, addingToGroup: groupID)
+                result.record = resolveSQLiteRecordPaths(result.record)
+                result.persistedRecord = result.persistedRecord.map(resolveSQLiteRecordPaths)
+                return result
             case let .json(store):
                 var database = try currentJSON(store)
                 var records = database.records.map { persistent in
@@ -246,7 +249,34 @@ final class DatabasePersistenceCoordinator: @unchecked Sendable {
                 jsonDatabaseCache = database
                 jsonRevision &+= 1
                 removeEvictedManagedImages(result.evictedRecords, remaining: records)
-                return HistoryCleanupPreview(recordCount: result.evictedRecords.count, reason: result.evictedRecords.isEmpty ? "" : L("记录预算", "Record budget"))
+                let preview = HistoryCleanupPreview(recordCount: result.evictedRecords.count, reason: result.evictedRecords.isEmpty ? "" : L("记录预算", "Record budget"))
+                let survived = !result.evictedRecords.contains(where: { $0.id == result.committedRecord.id })
+                return SQLiteDatabaseStore.RecordUpsertResult(
+                    record: result.committedRecord,
+                    persistedRecord: survived ? result.committedRecord : nil,
+                    cleanup: preview
+                )
+            }
+        }
+    }
+
+    /// 按主键同步读取单条记录，供贴图右键菜单即时读取最新收藏状态与路径。
+    func fetchRecord(id: UUID) -> ClipboardRecord? {
+        queue.sync {
+            guard let backend else { return nil }
+            switch backend {
+            case let .sqlite(store):
+                return (try? store.fetchRecord(id: id)).map(resolveSQLiteRecordPaths)
+            case let .json(store):
+                guard let database = try? currentJSON(store),
+                      let persistent = database.records.first(where: { $0.id == id }) else {
+                    return nil
+                }
+                var record = persistent.domainRecord
+                if let path = persistent.imagePath {
+                    record.imagePath = resolveStoredPath(path, under: AppPaths.imagesDirectory)
+                }
+                return record
             }
         }
     }

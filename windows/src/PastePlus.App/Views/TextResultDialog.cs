@@ -47,7 +47,8 @@ internal static class TextResultDialog
             {
                 try
                 {
-                    var path = Native.Windowing.SaveFileDialog.Choose(ownerHwnd, "txt", L("保存识别文字", "Save Recognized Text"));
+                    var initialDirectory = ExportPaths.ResolveExportDirectory(settings.Current);
+                    var path = Native.Windowing.SaveFileDialog.Choose(ownerHwnd, "txt", L("保存识别文字", "Save Recognized Text"), initialDirectory);
                     if (path is not null)
                     {
                         await File.WriteAllTextAsync(path, editor.Text, new UTF8Encoding(false));

@@ -63,6 +63,9 @@ struct PastePlusCoreBehaviorTests {
         try quickActionsMigrateAndPersist()
         try quickActionsQueryCompleteHistoryBySource()
         try quickActionDownloadsPreserveContentAndAvoidOverwrites()
+        try exportDirectoryPathRoundTripAndLegacyDecode()
+        try exportDirectoryResolutionAndFallback()
+        try sqliteUpsertCanonicalIDOnDedupAndFetchById()
         boundedWorkGateNeverExceedsCapacity()
         try retentionCleanupDeletesExpiredRecordsAndImageFiles()
         try todoConversionPreservesMetadata()
@@ -7021,5 +7024,187 @@ extension PastePlusCoreBehaviorTests {
 
         // Clamped to at most 2 steps per event.
         expectEqual(acc.consume(deltaY: 200, isDirectionInverted: false, isPrecise: true, isMomentum: false, now: 3.0), 2)
+    }
+
+    private static func exportDirectoryPathRoundTripAndLegacyDecode() throws {
+        expectEqual(AppSettings().exportDirectoryPath, "")
+
+        var configured = AppSettings()
+        configured.exportDirectoryPath = "/tmp/PastePlusExports"
+        configured.screenRecordSettings.outputDirectoryPath = "/tmp/PastePlusRecordings"
+        configured.screenRecordSettings.askOutputPathEveryTime = false
+
+        let encoded = try JSONEncoder().encode(PersistentSettings(settings: configured))
+        let decoded = try JSONDecoder().decode(PersistentSettings.self, from: encoded)
+        expectEqual(decoded.domainSettings.exportDirectoryPath, "/tmp/PastePlusExports")
+        expectEqual(decoded.domainSettings.screenRecordSettings.outputDirectoryPath, "/tmp/PastePlusRecordings")
+        expectFalse(decoded.domainSettings.screenRecordSettings.askOutputPathEveryTime)
+
+        // Legacy payload missing `exportDirectoryPath` must decode cleanly to "".
+        var jsonObject = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] ?? [:]
+        jsonObject.removeValue(forKey: "exportDirectoryPath")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+        let decodedLegacy = try JSONDecoder().decode(PersistentSettings.self, from: legacyData)
+        expectEqual(decodedLegacy.domainSettings.exportDirectoryPath, "")
+        expectEqual(decodedLegacy.domainSettings.screenRecordSettings.outputDirectoryPath, "/tmp/PastePlusRecordings")
+
+        // SQLite settings round-trip preserves `exportDirectoryPath`.
+        let fileManager = FileManager.default
+        let tempDir = fileManager.temporaryDirectory.appendingPathComponent("PastePlus-export-settings-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: tempDir) }
+        let store = SQLiteDatabaseStore(databaseURL: tempDir.appendingPathComponent("db.sqlite3"))
+        try store.open()
+        defer { store.close() }
+        try store.saveSettings(configured)
+        let loaded = try store.loadSettings()
+        expectEqual(loaded.exportDirectoryPath, "/tmp/PastePlusExports")
+        expectEqual(loaded.screenRecordSettings.outputDirectoryPath, "/tmp/PastePlusRecordings")
+    }
+
+    private static func exportDirectoryResolutionAndFallback() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent("PastePlus-export-fallback-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let fallback = root.appendingPathComponent("FallbackDownloads", isDirectory: true)
+        let custom = root.appendingPathComponent("Custom/Nested", isDirectory: true)
+
+        // Blank / whitespace resolves to fallback and creates it.
+        let resolvedBlank = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: "   ",
+            fallbackDirectory: fallback
+        )
+        expectEqual(resolvedBlank.standardizedFileURL, fallback.standardizedFileURL)
+        expectTrue(fileManager.fileExists(atPath: fallback.path))
+
+        // Valid missing custom directory is created and returned.
+        let resolvedCustom = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: custom.path,
+            fallbackDirectory: fallback
+        )
+        expectEqual(resolvedCustom.standardizedFileURL, custom.standardizedFileURL)
+        expectTrue(fileManager.fileExists(atPath: custom.path))
+
+        // Path blocked by a regular file falls back gracefully.
+        let blocked = root.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blocked)
+        let resolvedBlocked = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: blocked.path,
+            fallbackDirectory: fallback
+        )
+        expectEqual(resolvedBlocked.standardizedFileURL, fallback.standardizedFileURL)
+
+        // Save with valid custom path writes into custom directory; blocked path falls back.
+        let record = ClipboardRecord.fixture(kind: .text, preview: "hello", text: "hello world", createdAt: .constant)
+        let savedCustom = try ClipboardRecordExport.save(
+            record,
+            configuredPath: custom.path,
+            fallbackDirectory: fallback
+        )
+        expectEqual(savedCustom.deletingLastPathComponent().standardizedFileURL, custom.standardizedFileURL)
+        expectEqual(try String(contentsOf: savedCustom, encoding: .utf8), "hello world")
+
+        let savedFallback = try ClipboardRecordExport.save(
+            record,
+            configuredPath: blocked.path,
+            fallbackDirectory: fallback
+        )
+        expectEqual(savedFallback.deletingLastPathComponent().standardizedFileURL, fallback.standardizedFileURL)
+        expectEqual(try String(contentsOf: savedFallback, encoding: .utf8), "hello world")
+
+        // Unlinked PNG data export avoids overwrite and falls back when custom path is blocked.
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let firstPNG = try ClipboardRecordExport.saveImageData(
+            pngBytes,
+            pathExtension: "png",
+            baseName: "pin-shot",
+            configuredPath: custom.path,
+            fallbackDirectory: fallback
+        )
+        let secondPNG = try ClipboardRecordExport.saveImageData(
+            pngBytes,
+            pathExtension: "png",
+            baseName: "pin-shot",
+            configuredPath: custom.path,
+            fallbackDirectory: fallback
+        )
+        expectEqual(firstPNG.lastPathComponent, "pin-shot.png")
+        expectEqual(secondPNG.lastPathComponent, "pin-shot-1.png")
+        expectEqual(try Data(contentsOf: secondPNG), pngBytes)
+
+        let fallbackPNG = try ClipboardRecordExport.saveImageData(
+            pngBytes,
+            pathExtension: "png",
+            baseName: "pin-shot",
+            configuredPath: blocked.path,
+            fallbackDirectory: fallback
+        )
+        expectEqual(fallbackPNG.deletingLastPathComponent().standardizedFileURL, fallback.standardizedFileURL)
+        expectEqual(try Data(contentsOf: fallbackPNG), pngBytes)
+    }
+
+    private static func sqliteUpsertCanonicalIDOnDedupAndFetchById() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent("PastePlus-dedup-pk-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let store = SQLiteDatabaseStore(databaseURL: root.appendingPathComponent("db.sqlite3"))
+        try store.open()
+        defer { store.close() }
+
+        let limits = ClipboardHistoryLimits.default
+        let favDate = Date.constant.addingTimeInterval(30)
+        let original = ClipboardRecord.fixture(
+            kind: .text,
+            preview: "pinned text",
+            text: "pinned text",
+            contentHash: "hash-same-content",
+            createdAt: .constant,
+            favoritedAt: favDate
+        )
+        let firstResult = try store.upsertRecordReturningResult(original, limits: limits)
+        expectEqual(firstResult.record.id, original.id)
+        expectEqual(firstResult.persistedRecord?.id, original.id)
+
+        let group = ClipboardGroup(name: "Refs", colorIndex: 2)
+        try store.createGroup(group, recordIDs: [original.id])
+
+        // Upsert duplicate with different UUID: canonical ID must reuse `original.id` and keep favorite + group.
+        let duplicate = ClipboardRecord.fixture(
+            id: UUID(),
+            kind: .text,
+            preview: "pinned text",
+            text: "pinned text",
+            contentHash: "hash-same-content",
+            createdAt: Date.constant.addingTimeInterval(120)
+        )
+        expectTrue(duplicate.id != original.id)
+        let dedupResult = try store.upsertRecordReturningResult(duplicate, limits: limits)
+        expectEqual(dedupResult.record.id, original.id)
+        expectEqual(dedupResult.persistedRecord?.id, original.id)
+        expectEqual(dedupResult.persistedRecord?.favoritedAt, favDate)
+
+        // Primary-key lookup finds canonical record, not transient duplicate ID, and returns nil after delete.
+        let fetched = try store.fetchRecord(id: original.id)
+        expectEqual(fetched?.id, original.id)
+        expectEqual(fetched?.favoritedAt, favDate)
+        expectNil(try store.fetchRecord(id: duplicate.id))
+        expectNil(try store.fetchRecord(id: UUID()))
+
+        let memberships = try store.fetchGroupMembershipIndex()
+        expectEqual(memberships[original.id], [group.id])
+
+        try store.deleteRecord(id: original.id)
+        expectNil(try store.fetchRecord(id: original.id))
+
+        // JSON fallback budget helper also returns canonical committedRecord on dedup.
+        var inMemory: [ClipboardRecord] = [original]
+        let budgetResult = ClipboardHistoryBudget.upsert(duplicate, in: &inMemory, limits: limits)
+        expectTrue(budgetResult.isDuplicate)
+        expectEqual(budgetResult.committedRecord.id, original.id)
+        expectEqual(budgetResult.committedRecord.favoritedAt, favDate)
     }
 }

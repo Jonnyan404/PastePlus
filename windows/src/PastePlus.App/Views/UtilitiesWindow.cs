@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
+using PastePlus.Core.Services;
 using PastePlus.Core.Storage;
 using PastePlus.Native.Capture;
 using PastePlus.Native.Windowing;
@@ -34,6 +35,7 @@ internal sealed class UtilitiesWindow : Window
     private static (string Title, int Filter)[] Filters => [(L("全部", "All"), 0), (L("今天", "Today"), 1), (L("未完成", "Open"), 2), (L("已完成", "Done"), 3)];
 
     private readonly HistoryStore _store;
+    private readonly SettingsService _settings;
     private Palette _palette;
     private readonly Func<byte[], Task> _copy;
     private readonly Grid _root = new();
@@ -57,9 +59,9 @@ internal sealed class UtilitiesWindow : Window
     private ScrollViewer? _listScroller;
     private bool _closed;
 
-    public UtilitiesWindow(HistoryStore store, Palette palette, Func<byte[], Task> copy, bool qr, bool left = false)
+    public UtilitiesWindow(HistoryStore store, SettingsService settings, Palette palette, Func<byte[], Task> copy, bool qr, bool left = false)
     {
-        _store = store; _palette = palette; _copy = copy; _qr = qr;
+        _store = store; _settings = settings; _palette = palette; _copy = copy; _qr = qr;
         Title = L("PastePlus 待办", "PastePlus Todos");
         _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
         _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
@@ -671,7 +673,8 @@ internal sealed class UtilitiesWindow : Window
         left.Children.Add(SmallIcon(Icons.Download, L("另存为 PNG", "Save as PNG"), _palette.TextSecondary, async () =>
         {
             if (!File.Exists(path)) { ShowBanner(L("二维码图片文件不存在", "QR code image file not found"), Icons.Warning, _palette.Danger); return; }
-            if (await ImageRendering.SaveAsAsync(await File.ReadAllBytesAsync(path), Microsoft.UI.Win32Interop.GetWindowFromWindowId(AppWindow.Id)))
+            var initialDirectory = ExportPaths.ResolveExportDirectory(_settings.Current);
+            if (await ImageRendering.SaveAsAsync(await File.ReadAllBytesAsync(path), Microsoft.UI.Win32Interop.GetWindowFromWindowId(AppWindow.Id), initialDirectory))
                 ShowBanner(L("二维码已导出", "QR code exported"), "", _palette.Success);
         }));
         left.Children.Add(SmallIcon(Icons.Folder, L("在资源管理器中显示", "Show in Explorer"), _palette.TextSecondary, () =>

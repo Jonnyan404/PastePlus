@@ -78,6 +78,9 @@ public sealed class HistoryService : IAsyncDisposable
     public HistoryPage Query(HistoryQuery query, CancellationToken cancellation = default) =>
         _store.Query(query, cancellation);
 
+    /// <summary>按主键查询单条记录（不受当前面板分页与筛选影响）。</summary>
+    public ClipboardRecord? FindRecord(Guid id) => _store.FindById(id);
+
     public HistoryUsage Usage() => _store.Usage();
 
     /// <summary>图片记录在磁盘上的完整路径，用于显示缩略图。</summary>
@@ -115,6 +118,14 @@ public sealed class HistoryService : IAsyncDisposable
         await _clipboard.WriteImageAsync(png);
         await Task.Run(() => IngestAsync(new ClipboardPayload.Image(png), PastePlusSource));
     }
+
+    /// <summary>
+    /// 截图钉图主动入库（不覆盖系统剪贴板），来源记为 PastePlus；
+    /// 暂停监听时仍然记录，遵循收集模式；命中去重时返回已有记录（保留原 ID 与收藏状态）；
+    /// 超出预算或写库失败时返回 null，不阻塞钉图打开。
+    /// </summary>
+    public Task<ClipboardRecord?> IngestImageAsync(byte[] png) =>
+        Task.Run(() => IngestAsync(new ClipboardPayload.Image(png), PastePlusSource));
 
     /// <summary>复制识别出的文字、译文或取色值：与 <see cref="CopyImageAsync"/> 相同，写入剪贴板后显式入库。</summary>
     public async Task CopyTextAsync(string text)
@@ -304,26 +315,29 @@ public sealed class HistoryService : IAsyncDisposable
     internal Task IngestCurrentAsync(SourceApp? source) =>
         _settings.Current.IsMonitoringPaused ? Task.CompletedTask : IngestAsync(null, source);
 
-    private async Task IngestAsync(ClipboardPayload? payload, SourceApp? source)
+    private async Task<ClipboardRecord?> IngestAsync(ClipboardPayload? payload, SourceApp? source)
     {
         var settings = _settings.Current;
         try
         {
             payload ??= await _clipboard.ReadAsync(settings.HistoryLimits);
-            if (payload is null) return;
+            if (payload is null) return null;
 
             var record = ClipboardRecordFactory.Create(payload, settings.HistoryLimits, _clock.GetUtcNow(), source);
             var imageBytes = (payload as ClipboardPayload.Image)?.Png;
-            _store.Upsert(record, settings.HistoryLimits, addingToGroup: CollectingGroupId, imageBytes: imageBytes);
+            var persisted = _store.Upsert(record, settings.HistoryLimits, addingToGroup: CollectingGroupId, imageBytes: imageBytes);
             NotifyChanged();
+            return persisted;
         }
         catch (ClipboardRejectedException rejected)
         {
             Log.Info($"跳过剪贴板内容：{rejected.Message}");
+            return null;
         }
         catch (Exception error)
         {
             Log.Error("剪贴板入库失败", error);
+            return null;
         }
     }
 
