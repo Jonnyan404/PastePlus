@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       test_package_draft:
-        description: '把同版本测试包保存到私有草稿 Release（绕过 Actions 产物配额，不发布）'
+        description: '把同版本测试包保存到草稿 Release（绕过 Actions 产物配额，不发布）'
         type: boolean
         default: false
 
@@ -126,7 +126,7 @@ jobs:
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
           pwsh -NoProfile -STA -File scripts/ci/ui-snapshots.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data') -Out (Join-Path $env:RUNNER_TEMP 'ui-snapshots')
-      - name: Save private test package draft
+      - name: Save test package draft
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_package_draft }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -158,6 +158,16 @@ jobs:
           $version = (Get-Content VERSION -Raw).Trim()
           $build = (Get-Content BUILD_NUMBER -Raw).Trim()
           if ($env:TAG -ne "windows-v$version") { throw "标签 $env:TAG 与 windows/VERSION $version 不一致" }
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG --json url *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $global:LASTEXITCODE = 0
+          $ErrorActionPreference = $prevErrorAction
+          if ($releaseExists) {
+            Write-Host "::notice::GitHub Release $env:TAG 已存在，跳过创建（保留已有发布资产）。"
+            return
+          }
           $dist = Join-Path $env:RUNNER_TEMP 'github-release'
           New-Item -ItemType Directory -Force $dist | Out-Null
           Copy-Item releases/win/PastePlus-win-Installer.exe (Join-Path $dist "PastePlus-Windows-$version-$build-x64-Setup.exe")

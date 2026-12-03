@@ -23,7 +23,7 @@ body:
     attributes:
       label: PastePlus Version
       description: Found in Settings sidebar (e.g. v0.20.4 (281) or v0.14.1 (23))
-      placeholder: "v0.20.2 (278)"
+      placeholder: "v0.20.4 (281)"
     validations:
       required: true
   - type: input

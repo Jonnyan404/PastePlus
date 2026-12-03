@@ -21,8 +21,8 @@ PastePlus incorporates or links against the following third-party open-source li
 | Velopack | `1.2.161` | MIT | Windows installer & auto-update framework |
 | ZXing.Net | `0.16.11` | Apache-2.0 | QR code generation and decoding (compatible with GPLv3) |
 | Microsoft.Web.WebView2 (transitive) | `1.0.3719.77` | BSD-3-Clause | Platform web component |
-| Microsoft.WindowsAppSDK.WinUI | `2.6.4` | Microsoft Software License Terms | Proprietary Microsoft SDK; covered by the **GPLv3 Section 7 Exception** in [`LICENSE`](LICENSE) |
-| Microsoft.WindowsAppSDK.Runtime | `2.6.4` | Microsoft Software License Terms | Self-contained WinUI 3 runtime; covered by the **GPLv3 Section 7 Exception** in [`LICENSE`](LICENSE) |
+| Microsoft.WindowsAppSDK.WinUI | `2.6.4` | Microsoft Software License Terms | Proprietary Microsoft SDK; covered by the **GPLv3 Section 7 Exception** in [`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md) |
+| Microsoft.WindowsAppSDK.Runtime | `2.6.4` | Microsoft Software License Terms | Self-contained WinUI 3 runtime; covered by the **GPLv3 Section 7 Exception** in [`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md) |
 
 ### Windows Test-Only Dependencies (Not Distributed)
 

@@ -134,7 +134,7 @@ PastePlus 由独立开发者 **Kairos** 长期维护，源码与 GitHub Releases
 
 ## 开源协议与商标声明
 
-- 代码采用 **GNU General Public License v3.0**，并附带 **Microsoft Windows App SDK & WebView2 §7 链接/打包例外条款**，详见 [`LICENSE`](LICENSE)。
+- 代码采用 **GNU General Public License v3.0**，并附带 **Microsoft Windows App SDK & WebView2 §7 链接/打包例外条款**，详见 [`LICENSE`](LICENSE) 与 [`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md)。
 - `PastePlus` 名称、官方图标、Bundle ID（`local.pasteplus`）及官方更新源受 GPLv3 §7(e) 商标条款保留，详见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 第三方依赖许可清单见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
 - 提交外部 PR 需同意贡献者许可协议（CLA），详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

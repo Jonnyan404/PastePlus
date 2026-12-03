@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **PastePlus**! PastePlus is a dua
 
 ## 1. Before You Open a Pull Request
 
-- For bugs, use the [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) template and specify your platform (`macOS` or `Windows`), app version, and OS version.
+- For bugs, use the [Bug Report](https://github.com/k7airos/PastePlus/issues/new?template=bug_report.yml) template and specify your platform (`macOS` or `Windows`), app version, and OS version.
 - For large features or UI changes, open a Feature Request issue first to align on scope and cross-platform parity.
 - Keep PRs focused: one bug fix or cohesive feature per PR, without unrelated formatting churn.
 
@@ -52,7 +52,7 @@ bash windows/scripts/check-on-mac.sh
 
 ## 4. Contributor License Agreement (CLA)
 
-PastePlus is **dual-licensed** under the **GNU General Public License v3.0** (with the Windows App SDK Section 7 Exception) and a **commercial license** offered by the maintainer (**Kairos**). Because a standard DCO alone does not grant relicensing rights for commercial licensing, accepting external contributions requires a Contributor License Agreement (CLA).
+PastePlus is **dual-licensed** under the **GNU General Public License v3.0** ([`LICENSE`](LICENSE), with the Windows App SDK Section 7 Exception in [`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md)) and a **commercial license** offered by the maintainer (**Kairos**). Because a standard DCO alone does not grant relicensing rights for commercial licensing, accepting external contributions requires a Contributor License Agreement (CLA).
 
 By submitting a Pull Request to this repository and checking the CLA confirmation box in the PR template, you confirm that:
 

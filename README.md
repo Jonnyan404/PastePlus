@@ -145,7 +145,7 @@ PastePlus is developed and maintained independently by **Kairos**. Source code a
 
 ## License & Trademarks
 
-- Licensed under the **GNU General Public License v3.0** with the **Microsoft Windows App SDK & WebView2 Section 7 Exception** — see [`LICENSE`](LICENSE).
+- Licensed under the **GNU General Public License v3.0** with the **Microsoft Windows App SDK & WebView2 Section 7 Exception** — see [`LICENSE`](LICENSE) and [`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md).
 - The **PastePlus** name, official icons, Bundle ID (`local.pasteplus`), and official update feeds are reserved under GPLv3 §7(e) — see [`TRADEMARK.md`](TRADEMARK.md).
 - Third-party open-source notices are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 - External contributions require agreeing to our CLA — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
