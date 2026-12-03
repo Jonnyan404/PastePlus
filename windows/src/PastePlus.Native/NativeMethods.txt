@@ -214,3 +214,17 @@ SIIGBF
 GetObject
 GetDIBits
 BITMAP
+
+// 截图元素识别（UI Automation / 窗口过滤）
+CUIAutomation8
+CUIAutomation
+IUIAutomation
+IUIAutomation2
+IUIAutomationElement
+IUIAutomationCacheRequest
+IUIAutomationCondition
+IUIAutomationElementArray
+TreeScope
+AutomationElementMode
+UIA_PROPERTY_ID
+UIA_CONTROLTYPE_ID

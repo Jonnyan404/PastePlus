@@ -1115,7 +1115,8 @@ public sealed partial class SettingsWindow : Window
             TextAlignment = TextAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var resetDelay = IconButton(_palette, Icons.Refresh, L("恢复默认（140 ms）", "Reset to default (140 ms)"), () =>
+        var resetDelay = IconButton(_palette, Icons.Refresh,
+            L($"恢复默认（{CaptureElementPolicy.DefaultSnapDelayMs} ms，即时吸附）", $"Reset to default ({CaptureElementPolicy.DefaultSnapDelayMs} ms, instant)"), () =>
         {
             delaySlider.Value = CaptureElementPolicy.DefaultSnapDelayMs;
         });
@@ -1138,7 +1139,7 @@ public sealed partial class SettingsWindow : Window
         delayControls.Children.Add(delaySlider);
         delayControls.Children.Add(delayLabel);
         delayControls.Children.Add(resetDelay);
-        page.Children.Add(Group(L("选区与吸附", "Selection & Snapping"), L("悬停在窗口或控件上停留这段时间后吸附；滚动鼠标滚轮可逐级放大或缩小吸附范围。", "Hover dwell before snapping to an element; scroll the mouse wheel to step up or down the snap hierarchy."),
+        page.Children.Add(Group(L("选区与吸附", "Selection & Snapping"), L("0 ms 为即时吸附；调大后，指针停留这段时间才识别更细的控件（窗口切换始终即时）。滚动鼠标滚轮可逐级放大或缩小吸附范围。", "0 ms snaps instantly; larger values wait this long before detecting finer controls (window changes stay instant). Scroll the mouse wheel to step up or down the snap hierarchy."),
             Row(L("元素吸附延迟", "Element Snap Delay"), null, delayControls)));
         page.Children.Add(Group(L("标注与记忆", "Annotations & Memory"), null,
             Row(L("编号自动重排", "Auto-Renumber"), L("删除中间的序号后补齐后续编号。", "Renumbers remaining badges when an earlier one is deleted."), Toggle(current.ScreenshotRenumber, value => _settings.Update(settings => settings with { ScreenshotRenumber = value }))),

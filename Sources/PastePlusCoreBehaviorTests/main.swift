@@ -140,8 +140,11 @@ struct PastePlusCoreBehaviorTests {
         screenshotSelectionAndSnapPolicies()
         screenshotUIElementPolicyPicksControlsNotText()
         screenshotUIElementDescentStaysInsideBudgets()
+        screenshotUIElementDescentEmitsPostOrderAndDescendsRowsAndCells()
         screenshotAXWakePolicyLeavesExistingAssistiveStateAlone()
         screenshotAXHostProcessResolvesElectronHelperBundles()
+        screenshotAXHostProcessScopesWakeToLazyWebApps()
+        screenshotSpatialIndexEnforcesZOrderLeafStabilityContainersAndCap()
         screenshotExportLayoutAddsShadowPadding()
         screenshotExportPixelLayoutAlignsFractionalPaddingSymmetrically()
         screenshotShadowFollowsContentPadding()
@@ -4400,6 +4403,77 @@ struct PastePlusCoreBehaviorTests {
         expectTrue(capped.count <= ScreenshotUIElementPolicy.maximumChildrenPerNode + 1)
     }
 
+    private static func screenshotUIElementDescentEmitsPostOrderAndDescendsRowsAndCells() {
+        let window = ScreenshotRect(x: 0, y: 0, width: 1000, height: 800)
+        let web = ScreenshotRect(x: 0, y: 0, width: 800, height: 600)
+        let outerGroup = ScreenshotRect(x: 20, y: 20, width: 500, height: 400)
+        let innerCard = ScreenshotRect(x: 40, y: 40, width: 300, height: 200)
+        let badge = ScreenshotRect(x: 60, y: 60, width: 80, height: 30)
+
+        let nestedGroups: [Int: [(id: Int, role: String, rect: ScreenshotRect)]] = [
+            0: [(1, "AXGroup", outerGroup)],
+            1: [(2, "AXGroup", innerCard)],
+            2: [(3, "AXGroup", badge)]
+        ]
+        let groupCandidates = ScreenshotUIElementDescent.collect(
+            rootID: 0,
+            rootRole: "AXWebArea",
+            rootRect: web,
+            pointX: 80,
+            pointY: 75,
+            window: window,
+            hasBudget: { true },
+            childrenOf: { nestedGroups[$0] ?? [] }
+        )
+        // Post-order (deepest-first): badge must come before innerCard and outerGroup.
+        expectEqual(groupCandidates.first?.rect, badge)
+        expectEqual(ScreenshotUIElementPolicy.pickBestCandidate(groupCandidates), badge)
+
+        // AXRow and AXCell are preferred roles that still descend to reach inner controls.
+        expectTrue(ScreenshotUIElementPolicy.shouldDescend(role: "AXRow"))
+        expectTrue(ScreenshotUIElementPolicy.shouldDescend(role: "AXCell"))
+        expectTrue(ScreenshotUIElementPolicy.shouldDescend(role: "AXToolbar"))
+        expectFalse(ScreenshotUIElementPolicy.shouldDescend(role: "AXButton"))
+        expectFalse(ScreenshotUIElementPolicy.shouldDescend(role: "AXLink"))
+        expectFalse(ScreenshotUIElementPolicy.shouldDescend(role: "AXStaticText"))
+
+        let table = ScreenshotRect(x: 20, y: 20, width: 600, height: 400)
+        let row = ScreenshotRect(x: 20, y: 40, width: 600, height: 44)
+        let cell = ScreenshotRect(x: 400, y: 42, width: 180, height: 40)
+        let rowButton = ScreenshotRect(x: 460, y: 48, width: 80, height: 28)
+        let tableTree: [Int: [(id: Int, role: String, rect: ScreenshotRect)]] = [
+            0: [(1, "AXRow", row)],
+            1: [(2, "AXCell", cell)],
+            2: [(3, "AXButton", rowButton)]
+        ]
+        let buttonHit = ScreenshotUIElementDescent.collect(
+            rootID: 0,
+            rootRole: "AXTable",
+            rootRect: table,
+            pointX: 490,
+            pointY: 60,
+            window: window,
+            hasBudget: { true },
+            childrenOf: { tableTree[$0] ?? [] }
+        )
+        expectEqual(ScreenshotUIElementPolicy.pickBestCandidate(buttonHit), rowButton)
+        expectTrue(buttonHit.contains(where: { $0.role == "AXRow" && $0.rect == row }))
+        expectTrue(buttonHit.contains(where: { $0.role == "AXCell" && $0.rect == cell }))
+
+        // Point inside row but outside cell/button still picks the row.
+        let rowHit = ScreenshotUIElementDescent.collect(
+            rootID: 0,
+            rootRole: "AXTable",
+            rootRect: table,
+            pointX: 100,
+            pointY: 60,
+            window: window,
+            hasBudget: { true },
+            childrenOf: { tableTree[$0] ?? [] }
+        )
+        expectEqual(ScreenshotUIElementPolicy.pickBestCandidate(rowHit), row)
+    }
+
     private static func screenshotAXWakePolicyLeavesExistingAssistiveStateAlone() {
         expectFalse(ScreenshotAXWakePolicy.shouldSetAttribute(currentValue: true))
         expectTrue(ScreenshotAXWakePolicy.shouldSetAttribute(currentValue: false))
@@ -4439,6 +4513,233 @@ struct PastePlusCoreBehaviorTests {
                 fromHelperPath: "/Applications/Ghostty.app/Contents/MacOS/ghostty"
             )
         )
+    }
+
+    private static func screenshotAXHostProcessScopesWakeToLazyWebApps() {
+        expectTrue(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.google.Chrome",
+                frameworkEntries: [],
+                isHelperResolved: false
+            )
+        )
+        expectTrue(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.custom.electronapp",
+                frameworkEntries: ["Electron Framework.framework"],
+                isHelperResolved: false
+            )
+        )
+        expectTrue(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.custom.cefapp",
+                frameworkEntries: ["Chromium Embedded Framework.framework"],
+                isHelperResolved: false
+            )
+        )
+        expectTrue(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.unknown.app",
+                frameworkEntries: [],
+                isHelperResolved: true
+            )
+        )
+        // Native AppKit/SwiftUI/WebKit apps must never be forced into AXEnhancedUserInterface.
+        expectFalse(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.apple.Safari",
+                frameworkEntries: [],
+                isHelperResolved: false
+            )
+        )
+        expectFalse(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.apple.dt.Xcode",
+                frameworkEntries: ["DVTFoundation.framework"],
+                isHelperResolved: false
+            )
+        )
+        expectFalse(
+            ScreenshotAXHostProcess.requiresAccessibilityWake(
+                bundleIdentifier: "com.apple.finder",
+                frameworkEntries: [],
+                isHelperResolved: false
+            )
+        )
+        // Fast bundle-ID check avoids filesystem lookup for known Chromium/Electron apps.
+        expectTrue(ScreenshotAXHostProcess.matchesKnownLazyAXBundleIdentifier("com.google.Chrome"))
+        expectTrue(ScreenshotAXHostProcess.matchesKnownLazyAXBundleIdentifier("com.microsoft.VSCode"))
+        expectFalse(ScreenshotAXHostProcess.matchesKnownLazyAXBundleIdentifier("com.apple.Safari"))
+        expectFalse(ScreenshotAXHostProcess.matchesKnownLazyAXBundleIdentifier("com.apple.finder"))
+    }
+
+    private static func screenshotSpatialIndexEnforcesZOrderLeafStabilityContainersAndCap() {
+        let screen = ScreenshotRect(x: 0, y: 0, width: 1440, height: 900)
+        let frontWindow = ScreenshotSpatialIndex.WindowEntry(
+            windowID: 101,
+            rect: ScreenshotRect(x: 100, y: 100, width: 500, height: 400),
+            processID: 1001
+        )
+        let backWindow = ScreenshotSpatialIndex.WindowEntry(
+            windowID: 202,
+            rect: ScreenshotRect(x: 0, y: 0, width: 1200, height: 800),
+            processID: 2002
+        )
+
+        var index = ScreenshotSpatialIndex(windows: [frontWindow, backWindow])
+
+        let backButton = ScreenshotRect(x: 200, y: 200, width: 120, height: 40)
+        index.insert(
+            elements: [.init(rect: backButton, role: "AXButton", depth: 2)],
+            forWindowID: backWindow.windowID
+        )
+
+        // Z-order occlusion: overlapping point resolves to frontWindow, never leaking backWindow's button.
+        let occluded = index.query(atX: 250, y: 220)!
+        expectEqual(occluded.window.windowID, frontWindow.windowID)
+        expectTrue(occluded.candidates.isEmpty)
+        expectNil(occluded.preferred)
+        expectFalse(occluded.hitExploredLeaf)
+
+        // Exposed portion of backWindow still returns backWindow.
+        let exposed = index.query(atX: 900, y: 600)!
+        expectEqual(exposed.window.windowID, backWindow.windowID)
+
+        // Insert leaf button + enclosing container card into frontWindow.
+        let card = ScreenshotRect(x: 120, y: 120, width: 400, height: 300)
+        let frontButton = ScreenshotRect(x: 150, y: 150, width: 180, height: 40)
+        index.insert(
+            elements: [
+                .init(rect: card, role: "AXGroup", depth: 1),
+                .init(rect: frontButton, role: "AXButton", depth: 2)
+            ],
+            forWindowID: frontWindow.windowID
+        )
+
+        // Leaf stability: moving anywhere inside frontButton (>3 pt away) stays a zero-IPC explored leaf hit.
+        let hitLeft = index.query(atX: 160, y: 170)!
+        let hitRight = index.query(atX: 310, y: 170)!
+        expectTrue(hitLeft.hitExploredLeaf)
+        expectTrue(hitRight.hitExploredLeaf)
+        expectEqual(hitLeft.preferred, frontButton)
+        expectEqual(hitRight.preferred, frontButton)
+
+        // Container retention for instant scroll-wheel hierarchy stepping.
+        let hierarchy = ScreenshotSnapHierarchy.build(
+            candidates: hitRight.candidates,
+            preferredRect: hitRight.preferred,
+            windowRect: hitRight.window.rect,
+            screenBounds: screen
+        )
+        expectEqual(hierarchy.levels.map(\.kind), [.element, .element, .window, .fullScreen])
+        expectEqual(hierarchy.levels[0].rect, frontButton)
+        expectEqual(hierarchy.levels[1].rect, card)
+        expectEqual(hierarchy.current?.rect, frontButton)
+
+        // Moving off the leaf button into unexplored space inside the container card is NOT an explored leaf.
+        let unexploredInCard = index.query(atX: 450, y: 350)!
+        expectFalse(unexploredInCard.hitExploredLeaf)
+        expectEqual(unexploredInCard.preferred, card)
+
+        // Recording an exploredPoint uses a tight radius (<= 3 pt) so adjacent small
+        // controls (e.g. 12 pt traffic lights / checkboxes) are never swallowed.
+        expectTrue(ScreenshotSpatialIndex.exploredPointRadius <= 3.0)
+        index.insert(elements: [], forWindowID: frontWindow.windowID, exploredPoint: (450, 350))
+        expectTrue(index.query(atX: 452, y: 352)!.hitExploredLeaf)
+        expectFalse(index.query(atX: 455, y: 350)!.hitExploredLeaf)
+        expectFalse(index.query(atX: 490, y: 390)!.hitExploredLeaf)
+
+        // Catch-all container roles (AXSheet/AXPopover/AXDrawer/AXLayoutArea/AXUnknown),
+        // wrapper-prone AXLink/AXImage, and strict ancestors (`isLeaf: false`) must NOT
+        // default to `isLeaf = true` or suppress future AX probing.
+        var nonLeafIndex = ScreenshotSpatialIndex(windows: [backWindow])
+        let wrapperRoles = [
+            "AXSheet", "AXPopover", "AXDrawer", "AXLayoutArea",
+            "AXUnknown", "AXLink", "AXImage"
+        ]
+        for (idx, role) in wrapperRoles.enumerated() {
+            let x = 20.0 + Double(idx * 100)
+            nonLeafIndex.insert(
+                elements: [.init(rect: ScreenshotRect(x: x, y: 20, width: 80, height: 60), role: role, depth: 1)],
+                forWindowID: backWindow.windowID
+            )
+            let q = nonLeafIndex.query(atX: x + 20, y: 40)!
+            expectFalse(q.hitExploredLeaf)
+            expectEqual(q.candidates.first?.role, role)
+        }
+        // Strict ancestor passed explicitly with `isLeaf: false` never blocks probing
+        // even when its role is an atomic leaf role.
+        nonLeafIndex.insert(
+            elements: [
+                .init(
+                    rect: ScreenshotRect(x: 800, y: 20, width: 120, height: 60),
+                    role: "AXButton",
+                    depth: 1,
+                    isLeaf: false
+                )
+            ],
+            forWindowID: backWindow.windowID
+        )
+        expectFalse(nonLeafIndex.query(atX: 840, y: 40)!.hitExploredLeaf)
+
+        // Strict weak ordering: 30 distinct overlapping rects with near-equal fractional
+        // areas (400.0, 400.4, 400.8, ... with conflicting depths) must sort deterministically
+        // without violating strict weak ordering.
+        var swoIndex = ScreenshotSpatialIndex(windows: [backWindow])
+        var nearEqual: [ScreenshotSpatialIndex.ElementEntry] = []
+        for i in 0..<30 {
+            let width = 40.0 + Double(i) * 0.04 // areas 400.0, 400.4, 400.8, ...
+            nearEqual.append(
+                .init(
+                    rect: ScreenshotRect(x: 270.0 + Double(i), y: 290.0, width: width, height: 10.0),
+                    role: "AXGroup",
+                    depth: 30 - i
+                )
+            )
+        }
+        swoIndex.insert(elements: nearEqual, forWindowID: backWindow.windowID)
+        expectEqual(swoIndex.elementCount(forWindowID: backWindow.windowID), 30)
+        let swoResult = swoIndex.query(atX: 305, y: 295)!
+        expectEqual(swoResult.candidates.count, 30)
+        for i in 1..<swoResult.candidates.count {
+            let prevArea = Int(swoResult.candidates[i - 1].rect.area.rounded())
+            let currArea = Int(swoResult.candidates[i].rect.area.rounded())
+            expectTrue(prevArea <= currArea)
+        }
+
+        // Deduplication merges identical rects & per-window cap prevents unbounded growth
+        // and skips recording `exploredPoint` when incoming elements were dropped by cap.
+        var capIndex = ScreenshotSpatialIndex(windows: [backWindow])
+        let dupRect = ScreenshotRect(x: 50, y: 50, width: 60, height: 24)
+        capIndex.insert(
+            elements: [
+                .init(rect: dupRect, role: "AXGroup", depth: 1),
+                .init(rect: dupRect, role: "AXButton", depth: 2)
+            ],
+            forWindowID: backWindow.windowID
+        )
+        expectEqual(capIndex.elementCount(forWindowID: backWindow.windowID), 1)
+        let mergedHit = capIndex.query(atX: 60, y: 60)!
+        expectTrue(mergedHit.hitExploredLeaf)
+        expectEqual(mergedHit.candidates.first?.role, "AXButton")
+
+        var bulk: [ScreenshotSpatialIndex.ElementEntry] = []
+        bulk.reserveCapacity(ScreenshotSpatialIndex.maximumElementsPerWindow + 200)
+        for i in 0..<(ScreenshotSpatialIndex.maximumElementsPerWindow + 200) {
+            let col = i % 100
+            let row = i / 100
+            bulk.append(
+                .init(
+                    rect: ScreenshotRect(x: Double(col * 10), y: Double(row * 10), width: 8, height: 8),
+                    role: "AXButton",
+                    depth: 1
+                )
+            )
+        }
+        capIndex.insert(elements: bulk, forWindowID: backWindow.windowID, exploredPoint: (1150, 750))
+        expectEqual(capIndex.elementCount(forWindowID: backWindow.windowID), ScreenshotSpatialIndex.maximumElementsPerWindow)
+        // Because cap dropped elements, `exploredPoint` at (1150, 750) must NOT be marked explored.
+        expectFalse(capIndex.query(atX: 1150, y: 750)!.hitExploredLeaf)
     }
 
     private static func screenshotExportLayoutAddsShadowPadding() {
@@ -6815,20 +7116,23 @@ extension PastePlusCoreBehaviorTests {
     }
 
     private static func screenshotElementSnapDelayCodecAndClamp() throws {
-        // Default and clamping on init.
-        expectEqual(ScreenshotStyle.default.elementSnapDelayMilliseconds, 140)
-        expectEqual(ScreenshotStyle.clampedElementSnapDelayMilliseconds(0), 40)
+        // Default (0 ms instant) and clamping on init.
+        expectEqual(ScreenshotStyle.default.elementSnapDelayMilliseconds, 0)
+        expectEqual(ScreenshotStyle.elementSnapDelayRange, 0...1000)
+        expectEqual(ScreenshotStyle.clampedElementSnapDelayMilliseconds(-20), 0)
+        expectEqual(ScreenshotStyle.clampedElementSnapDelayMilliseconds(0), 0)
         expectEqual(ScreenshotStyle.clampedElementSnapDelayMilliseconds(2000), 1000)
         expectEqual(ScreenshotStyle.clampedElementSnapDelayMilliseconds(260), 260)
-        expectEqual(ScreenshotStyle(elementSnapDelayMilliseconds: 10).elementSnapDelayMilliseconds, 40)
+        expectEqual(ScreenshotStyle(elementSnapDelayMilliseconds: -10).elementSnapDelayMilliseconds, 0)
+        expectEqual(ScreenshotStyle(elementSnapDelayMilliseconds: 10).elementSnapDelayMilliseconds, 10)
         expectEqual(ScreenshotStyle(elementSnapDelayMilliseconds: 5000).elementSnapDelayMilliseconds, 1000)
 
-        // Missing field decodes to default 140.
+        // Missing field decodes to default 0.
         let legacyJSON = Data("{\"cornerRadius\":12}".utf8)
         let legacyDecoded = try JSONDecoder().decode(ScreenshotStyle.self, from: legacyJSON)
-        expectEqual(legacyDecoded.elementSnapDelayMilliseconds, 140)
+        expectEqual(legacyDecoded.elementSnapDelayMilliseconds, 0)
 
-        // Round-trip encode/decode preserves custom value.
+        // Round-trip encode/decode preserves custom value (including 0 and dwell delays).
         let custom = ScreenshotStyle(elementSnapDelayMilliseconds: 320)
         let encoded = try JSONEncoder().encode(custom)
         let decoded = try JSONDecoder().decode(ScreenshotStyle.self, from: encoded)
@@ -6894,16 +7198,20 @@ extension PastePlusCoreBehaviorTests {
         expectEqual(first.cornerRadius, 2)
         expectTrue(first.settled)
 
+        // Tightened spring tuning.
+        expectEqual(ScreenshotSnapMorph.response, 0.11)
+        expectEqual(ScreenshotSnapMorph.maximumSettleDuration, 0.22)
+
         // Smooth interpolation to targetB.
         morph.setTarget(targetB, at: 10.5, reduceMotion: false)
-        let mid = morph.evaluate(at: 10.5 + 0.08)!
+        let mid = morph.evaluate(at: 10.5 + 0.04)!
         expectFalse(mid.settled)
         expectTrue(mid.rect.x > targetA.rect.x && mid.rect.x < targetB.rect.x)
         expectTrue(mid.rect.width > targetA.rect.width && mid.rect.width < targetB.rect.width)
         expectTrue(mid.cornerRadius > 0 && mid.cornerRadius < 2)
 
         // Mid-flight retarget continuity: position at exact retarget time has zero jump.
-        let retargetTime = 10.5 + 0.08
+        let retargetTime = 10.5 + 0.04
         let beforeRetarget = morph.evaluate(at: retargetTime)!
         morph.setTarget(targetC, at: retargetTime, reduceMotion: false)
         let afterRetarget = morph.evaluate(at: retargetTime)!

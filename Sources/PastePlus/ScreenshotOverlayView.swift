@@ -2,57 +2,106 @@ import AppKit
 import PastePlusCore
 import SwiftUI
 
-@MainActor
-private final class HoverMorphDriver: ObservableObject {
-    private var morph = ScreenshotSnapMorph()
-    @Published private(set) var isAnimating = false
-    private var settleTask: Task<Void, Never>?
+/// Isolated `.selecting` hover layer observing only `ScreenshotHoverState`,
+/// keeping the full-screen frozen screenshot `Image` out of 60–120 Hz hover diffs.
+private struct ScreenshotSelectingHoverOverlay: View {
+    @ObservedObject var hoverState: ScreenshotHoverState
+    let size: CGSize
+    let origin: CGPoint
+    let screenHeight: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    func update(target: ScreenshotHoverTarget?, reduceMotion: Bool) {
-        settleTask?.cancel()
-        settleTask = nil
-        guard let target else {
-            morph.reset()
-            if isAnimating {
-                isAnimating = false
+    var body: some View {
+        TimelineView(.animation(paused: !hoverState.isAnimating)) { _ in
+            let sample = hoverState.sample() ?? hoverState.snapTarget.map {
+                ScreenshotSnapMorph.Sample(
+                    rect: $0.rect,
+                    cornerRadius: ScreenshotHoverPolicy.cornerRadius(for: $0.kind),
+                    settled: true
+                )
             }
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        morph.setTarget(target, at: now, reduceMotion: reduceMotion)
-        if morph.evaluate(at: now)?.settled ?? true {
-            if isAnimating {
-                isAnimating = false
+            let _ = {
+                if hoverState.isAnimating, sample?.settled ?? true {
+                    hoverState.notifySettledIfNeeded()
+                }
+            }()
+            ZStack(alignment: .topLeading) {
+                Canvas { context, canvasSize in
+                    var maskPath = Path(CGRect(origin: .zero, size: canvasSize))
+                    if let sample {
+                        let local = localRect(sample.rect)
+                        let radius = CGFloat(max(0, sample.cornerRadius))
+                        if radius > 0.01 {
+                            maskPath.addRoundedRect(
+                                in: local,
+                                cornerSize: CGSize(width: radius, height: radius),
+                                style: .continuous
+                            )
+                        } else {
+                            maskPath.addRect(local)
+                        }
+                    }
+                    context.fill(
+                        maskPath,
+                        with: .color(.black.opacity(0.50)),
+                        style: FillStyle(eoFill: true)
+                    )
+
+                    if let sample {
+                        let local = localRect(sample.rect)
+                        let lineWidth: CGFloat = 2
+                        let insetRect = local.width > lineWidth && local.height > lineWidth
+                            ? local.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+                            : local
+                        let radius = max(0, CGFloat(sample.cornerRadius) - lineWidth / 2)
+                        let borderPath = radius > 0.01
+                            ? Path(roundedRect: insetRect, cornerRadius: radius, style: .continuous)
+                            : Path(insetRect)
+                        context.stroke(borderPath, with: .color(PanelDesign.accent), lineWidth: lineWidth)
+                    }
+                }
+                .allowsHitTesting(false)
+
+                if let sample, let hint = hoverState.snapLevelHint {
+                    let local = localRect(sample.rect)
+                    let clampedX = min(max(local.midX, 90), max(90, size.width - 90))
+                    Text(hint)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(ScreenshotToolbarChrome.label)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            PanelChromeShape(role: .capsule, corner: 5)
+                                .fill(ScreenshotToolbarChrome.panelFill.opacity(0.92))
+                        )
+                        .overlay(
+                            PanelChromeBorder(
+                                role: .capsule,
+                                color: ScreenshotToolbarChrome.usesStructuredChrome
+                                    ? ScreenshotToolbarChrome.panelStroke
+                                    : Color.clear,
+                                calibrationColor: PanelDesign.accent,
+                                corner: 5
+                            )
+                        )
+                        .position(x: clampedX, y: max(18, local.minY - 16))
+                        .allowsHitTesting(false)
+                }
             }
-            return
         }
-        if !isAnimating {
-            isAnimating = true
+        .onAppear {
+            hoverState.setReduceMotion(reduceMotion)
         }
-        let settleDelay = UInt64((ScreenshotSnapMorph.maximumSettleDuration + 0.02) * 1_000_000_000)
-        settleTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: settleDelay)
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.settleTask = nil
-            self.isAnimating = false
+        .onChange(of: reduceMotion) { _, value in
+            hoverState.setReduceMotion(value)
         }
     }
 
-    func sample() -> ScreenshotSnapMorph.Sample? {
-        morph.evaluate(at: ProcessInfo.processInfo.systemUptime)
-    }
-
-    func cancel() {
-        settleTask?.cancel()
-        settleTask = nil
-        morph.reset()
-        if isAnimating {
-            isAnimating = false
-        }
+    private func localRect(_ rect: ScreenshotRect) -> CGRect {
+        let x = rect.minX - Double(origin.x)
+        let yFromBottom = rect.minY - Double(origin.y)
+        let y = screenHeight - yFromBottom - rect.height
+        return CGRect(x: x, y: y, width: rect.width, height: rect.height)
     }
 }
 
@@ -65,7 +114,6 @@ struct ScreenshotOverlayView: View {
     @State private var selectionPulseOpacity: Double = 1
     @State private var measuredOptionsRowWidth: CGFloat = 0
     @StateObject private var tooltipState = ScreenshotToolbarTooltipState()
-    @StateObject private var hoverMorph = HoverMorphDriver()
 
     var body: some View {
         let _ = themeController.revision
@@ -91,65 +139,18 @@ struct ScreenshotOverlayView: View {
                 }
 
                 if controller.phase == .selecting && activeSelection == nil {
-                    TimelineView(.animation(paused: !hoverMorph.isAnimating)) { _ in
-                        let sample = hoverMorph.sample() ?? controller.hoverSnapTarget.map {
-                            ScreenshotSnapMorph.Sample(
-                                rect: $0.rect,
-                                cornerRadius: ScreenshotHoverPolicy.cornerRadius(for: $0.kind),
-                                settled: true
-                            )
-                        }
-                        ZStack(alignment: .topLeading) {
-                            dimOverlay(
-                                size: geo.size,
-                                origin: origin,
-                                screenHeight: screenHeight,
-                                style: style,
-                                hoverSample: sample
-                            )
-                            if let sample {
-                                accentBorder(
-                                    sample.rect,
-                                    origin: origin,
-                                    screenHeight: screenHeight,
-                                    lineWidth: 2,
-                                    cornerRadius: CGFloat(sample.cornerRadius)
-                                )
-                                if let hint = controller.hoverSnapLevelHint {
-                                    let local = localRect(sample.rect, origin: origin, screenHeight: screenHeight)
-                                    let clampedX = min(max(local.midX, 90), max(90, geo.size.width - 90))
-                                    Text(hint)
-                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(ScreenshotToolbarChrome.label)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            PanelChromeShape(role: .capsule, corner: 5)
-                                                .fill(ScreenshotToolbarChrome.panelFill.opacity(0.92))
-                                        )
-                                        .overlay(
-                                            PanelChromeBorder(
-                                                role: .capsule,
-                                                color: ScreenshotToolbarChrome.usesStructuredChrome
-                                                    ? ScreenshotToolbarChrome.panelStroke
-                                                    : Color.clear,
-                                                calibrationColor: PanelDesign.accent,
-                                                corner: 5
-                                            )
-                                        )
-                                        .position(x: clampedX, y: max(18, local.minY - 16))
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                        }
-                    }
+                    ScreenshotSelectingHoverOverlay(
+                        hoverState: controller.hoverState,
+                        size: geo.size,
+                        origin: origin,
+                        screenHeight: screenHeight
+                    )
                 } else {
                     dimOverlay(
                         size: geo.size,
                         origin: origin,
                         screenHeight: screenHeight,
-                        style: style,
-                        hoverSample: nil
+                        style: style
                     )
                 }
 
@@ -242,21 +243,11 @@ struct ScreenshotOverlayView: View {
         }
         .ignoresSafeArea()
         .transaction { $0.animation = nil }
-        .onAppear {
-            syncHoverMorph()
-        }
-        .onChange(of: controller.hoverSnapTarget) { _, _ in
-            syncHoverMorph()
-        }
-        .onChange(of: activeSelection != nil) { _, _ in
-            syncHoverMorph()
-        }
         .onChange(of: controller.phase) { _, phase in
             tooltipState.dismissImmediately()
             if phase != .annotating {
                 measuredOptionsRowWidth = 0
             }
-            syncHoverMorph()
         }
         .onChange(of: controller.isDragging) { _, dragging in
             if dragging {
@@ -275,15 +266,8 @@ struct ScreenshotOverlayView: View {
         .onDisappear {
             tooltipState.dismissImmediately()
             measuredOptionsRowWidth = 0
-            hoverMorph.cancel()
+            controller.hoverState.reset()
         }
-    }
-
-    private func syncHoverMorph() {
-        let target = (controller.phase == .selecting && activeSelection == nil)
-            ? controller.hoverSnapTarget
-            : nil
-        hoverMorph.update(target: target, reduceMotion: reduceMotion)
     }
 
     private var activeSelection: ScreenshotRect? {
@@ -299,16 +283,10 @@ struct ScreenshotOverlayView: View {
         size: CGSize,
         origin: CGPoint,
         screenHeight: Double,
-        style: ScreenshotStyle,
-        hoverSample: ScreenshotSnapMorph.Sample?
+        style: ScreenshotStyle
     ) -> some View {
         Canvas { context, canvasSize in
-            context.fill(
-                Path(CGRect(origin: .zero, size: canvasSize)),
-                with: .color(.black.opacity(0.50))
-            )
-            context.blendMode = .destinationOut
-
+            let fullBounds = CGRect(origin: .zero, size: canvasSize)
             if let rect = activeSelection {
                 let content = localRect(rect, origin: origin, screenHeight: screenHeight)
                 let radius = previewCornerRadius(style: style, content: content)
@@ -316,46 +294,50 @@ struct ScreenshotOverlayView: View {
 
                 if padding > 0.5 {
                     let outer = content.insetBy(dx: -padding, dy: -padding)
-                    context.fill(
-                        Path(roundedRect: outer, cornerRadius: radius + padding * 0.15, style: .continuous),
-                        with: .color(.white.opacity(0.55))
-                    )
-                }
+                    let outerRadius = radius + padding * 0.15
 
-                context.fill(
-                    Path(roundedRect: content, cornerRadius: radius, style: .continuous),
-                    with: .color(.white)
-                )
-            } else if let hoverSample {
-                let local = localRect(hoverSample.rect, origin: origin, screenHeight: screenHeight)
-                let radius = CGFloat(max(0, hoverSample.cornerRadius))
-                if radius > 0.01 {
+                    var outerMask = Path(fullBounds)
+                    outerMask.addRoundedRect(
+                        in: outer,
+                        cornerSize: CGSize(width: outerRadius, height: outerRadius),
+                        style: .continuous
+                    )
                     context.fill(
-                        Path(roundedRect: local, cornerRadius: radius, style: .continuous),
-                        with: .color(.white)
+                        outerMask,
+                        with: .color(.black.opacity(0.50)),
+                        style: FillStyle(eoFill: true)
+                    )
+
+                    var paddingRing = Path(roundedRect: outer, cornerRadius: outerRadius, style: .continuous)
+                    paddingRing.addRoundedRect(
+                        in: content,
+                        cornerSize: CGSize(width: radius, height: radius),
+                        style: .continuous
+                    )
+                    // Matches prior `.destinationOut` white@0.55 over black@0.50: 0.50 * (1 - 0.55) = 0.225.
+                    context.fill(
+                        paddingRing,
+                        with: .color(.black.opacity(0.225)),
+                        style: FillStyle(eoFill: true)
                     )
                 } else {
-                    context.fill(Path(local), with: .color(.white))
+                    var mask = Path(fullBounds)
+                    mask.addRoundedRect(
+                        in: content,
+                        cornerSize: CGSize(width: radius, height: radius),
+                        style: .continuous
+                    )
+                    context.fill(
+                        mask,
+                        with: .color(.black.opacity(0.50)),
+                        style: FillStyle(eoFill: true)
+                    )
                 }
+            } else {
+                context.fill(Path(fullBounds), with: .color(.black.opacity(0.50)))
             }
         }
-        .compositingGroup()
         .allowsHitTesting(false)
-    }
-
-    private func accentBorder(
-        _ rect: ScreenshotRect,
-        origin: CGPoint,
-        screenHeight: Double,
-        lineWidth: CGFloat,
-        cornerRadius: CGFloat
-    ) -> some View {
-        let local = localRect(rect, origin: origin, screenHeight: screenHeight)
-        return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .strokeBorder(PanelDesign.accent, lineWidth: lineWidth)
-            .frame(width: max(local.width, 1), height: max(local.height, 1))
-            .position(x: local.midX, y: local.midY)
-            .allowsHitTesting(false)
     }
 
     private func selectionChrome(

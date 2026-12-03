@@ -50,10 +50,16 @@ internal sealed partial class ScreenshotWindow
     private Grid _toolbarHost = null!;
     private Microsoft.UI.Xaml.Shapes.Path _mask = null!;
     private Microsoft.UI.Xaml.Shapes.Path _paddingRing = null!;
+    private readonly MutableRingGeometry _maskGeometry = new();
+    private readonly MutableRingGeometry _paddingGeometry = new();
     private Rectangle _paddingOutline = null!;
     private readonly List<Ellipse> _handles = [];
+    private bool _handlesShown;
     private Border _sizeLabel = null!;
     private TextBlock _sizeText = null!;
+    private (int Width, int Height, int Level, int Count, CaptureSnapTargetKind Kind, bool Hint) _sizeTextKey = (-1, -1, -1, -1, default, false);
+    private Rect _sizeLabelAnchor;
+    private double _sizeLabelPadding;
     private double _mosaicBlock = 12;
 
     private Border BuildToolbar()
@@ -414,7 +420,7 @@ internal sealed partial class ScreenshotWindow
         _overlay.Children.Add(_paddingOutline);
         for (var index = 0; index < 8; index++)
         {
-            var handle = new Ellipse { Width = 7, Height = 7, Fill = Palette.Brush(Color.FromArgb(255, 255, 255, 255)), Stroke = Palette.Brush(_palette.Accent), StrokeThickness = 1.5, IsHitTestVisible = false };
+            var handle = new Ellipse { Width = 7, Height = 7, Fill = Palette.Brush(Color.FromArgb(255, 255, 255, 255)), Stroke = Palette.Brush(_palette.Accent), StrokeThickness = 1.5, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
             _handles.Add(handle);
         }
         _sizeText = _chrome.Text("", 11, _chrome.LabelColor);
@@ -425,7 +431,8 @@ internal sealed partial class ScreenshotWindow
             Background = Palette.Brush(Palette.Alpha(_chrome.PanelFill, 0.92)), Child = _sizeText, IsHitTestVisible = false,
             Visibility = Visibility.Collapsed,
         };
-        _sizeLabel.SizeChanged += (_, _) => UpdateSelectionChrome();
+        // 尺寸标签量好大小后只需要重新摆位，不必整套重算遮罩。
+        _sizeLabel.SizeChanged += (_, _) => PlaceSizeLabel();
     }
 
     /// <summary>选区上下的装饰都放在选区边框之后加入，保证盖在标注上面。</summary>
@@ -440,7 +447,10 @@ internal sealed partial class ScreenshotWindow
     private double PreviewRadius(Rect content) => _imageMode || !_locked ? 0
         : Math.Min(Math.Max(0, _outputRadius), Math.Min(content.Width, content.Height) / 2);
 
-    /// <summary>遮罩、边距预览、选区边框、拖拽圆点和尺寸标签，跟着选区和输出样式一起更新。</summary>
+    /// <summary>
+    /// 遮罩、边距预览、选区边框、拖拽圆点和尺寸标签，跟着选区和输出样式一起更新。
+    /// 悬停形变时每帧都会调用：遮罩几何原地改顶点，隐藏的拖拽圆点不碰，尺寸文字没变就不重写。
+    /// </summary>
     private void UpdateSelectionChrome()
     {
         if (_mask is null) return;
@@ -449,6 +459,7 @@ internal sealed partial class ScreenshotWindow
         {
             _mask.Visibility = _paddingRing.Visibility = _paddingOutline.Visibility = _sizeLabel.Visibility = Visibility.Collapsed;
             foreach (var handle in _handles) handle.Visibility = Visibility.Collapsed;
+            _handlesShown = false;
             return;
         }
         var morphing = !_locked && _morphSample is not null;
@@ -460,12 +471,14 @@ internal sealed partial class ScreenshotWindow
         var padding = visible ? PreviewPadding : 0;
         var outer = new Rect(content.X - padding, content.Y - padding, content.Width + 2 * padding, content.Height + 2 * padding);
         var outerRadius = radius + padding * 0.15;
-        _mask.Data = RoundedGeometry.Ring(full, 0, visible ? outer : content, outerRadius);
+        if (_maskGeometry.Update(full, 0, visible ? outer : content, outerRadius)) _mask.Data = _maskGeometry.Current;
         _mask.Visibility = Visibility.Visible;
-        _paddingRing.Visibility = _paddingOutline.Visibility = padding > 0.5 ? Visibility.Visible : Visibility.Collapsed;
-        if (padding > 0.5)
+        var showPadding = padding > 0.5;
+        var paddingVisibility = showPadding ? Visibility.Visible : Visibility.Collapsed;
+        if (_paddingRing.Visibility != paddingVisibility) _paddingRing.Visibility = _paddingOutline.Visibility = paddingVisibility;
+        if (showPadding)
         {
-            _paddingRing.Data = RoundedGeometry.Ring(outer, outerRadius, content, radius);
+            if (_paddingGeometry.Update(outer, outerRadius, content, radius)) _paddingRing.Data = _paddingGeometry.Current;
             Canvas.SetLeft(_paddingOutline, outer.X); Canvas.SetTop(_paddingOutline, outer.Y);
             _paddingOutline.Width = outer.Width; _paddingOutline.Height = outer.Height;
             _paddingOutline.RadiusX = _paddingOutline.RadiusY = outerRadius;
@@ -474,28 +487,52 @@ internal sealed partial class ScreenshotWindow
         _selection.StrokeThickness = _locked ? 1.5 : 2;
 
         var showHandles = visible && _locked;
-        var points = new[]
+        if (showHandles)
         {
-            (content.Left, content.Top), (content.Left + content.Width / 2, content.Top), (content.Right, content.Top),
-            (content.Right, content.Top + content.Height / 2), (content.Right, content.Bottom),
-            (content.Left + content.Width / 2, content.Bottom), (content.Left, content.Bottom), (content.Left, content.Top + content.Height / 2),
-        };
-        for (var index = 0; index < _handles.Count; index++)
+            var centerX = content.Left + content.Width / 2;
+            var centerY = content.Top + content.Height / 2;
+            PlaceHandle(0, content.Left, content.Top); PlaceHandle(1, centerX, content.Top); PlaceHandle(2, content.Right, content.Top);
+            PlaceHandle(3, content.Right, centerY); PlaceHandle(4, content.Right, content.Bottom);
+            PlaceHandle(5, centerX, content.Bottom); PlaceHandle(6, content.Left, content.Bottom); PlaceHandle(7, content.Left, centerY);
+        }
+        if (showHandles != _handlesShown)
         {
-            _handles[index].Visibility = showHandles ? Visibility.Visible : Visibility.Collapsed;
-            Canvas.SetLeft(_handles[index], points[index].Item1 - 3.5);
-            Canvas.SetTop(_handles[index], points[index].Item2 - 3.5);
+            _handlesShown = showHandles;
+            foreach (var handle in _handles) handle.Visibility = showHandles ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        _sizeLabel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        var labelVisibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (_sizeLabel.Visibility != labelVisibility) _sizeLabel.Visibility = labelVisibility;
         if (visible)
         {
-            if (!_locked && _scrollHintVisible && _hoverHierarchy.Count > 0 && _hoverHierarchy.Current is { } currentTarget)
-                _sizeText.Text = $"{_region.Width} × {_region.Height} · {CaptureElementPolicy.KindDisplayName(currentTarget.Kind)} {_hoverHierarchy.SelectedIndex + 1}/{_hoverHierarchy.Count}";
-            else
-                _sizeText.Text = $"{_region.Width} × {_region.Height}";
-            Canvas.SetLeft(_sizeLabel, content.X + content.Width / 2 - _sizeLabel.ActualWidth / 2);
-            Canvas.SetTop(_sizeLabel, Math.Max(14, content.Top - padding - 16) - _sizeLabel.ActualHeight / 2);
+            var hint = !_locked && _scrollHintVisible && _hoverHierarchy.Count > 0 && _hoverHierarchy.Current is not null;
+            var key = (_region.Width, _region.Height,
+                hint ? _hoverHierarchy.SelectedIndex : -1, hint ? _hoverHierarchy.Count : -1,
+                hint ? _hoverHierarchy.Current!.Value.Kind : default, hint);
+            if (key != _sizeTextKey)
+            {
+                _sizeTextKey = key;
+                _sizeText.Text = hint
+                    ? $"{_region.Width} × {_region.Height} · {CaptureElementPolicy.KindDisplayName(key.Item5)} {key.Item3 + 1}/{key.Item4}"
+                    : $"{_region.Width} × {_region.Height}";
+            }
+            _sizeLabelAnchor = content;
+            _sizeLabelPadding = padding;
+            PlaceSizeLabel();
         }
+    }
+
+    private void PlaceHandle(int index, double x, double y)
+    {
+        Canvas.SetLeft(_handles[index], x - 3.5);
+        Canvas.SetTop(_handles[index], y - 3.5);
+    }
+
+    private void PlaceSizeLabel()
+    {
+        if (_sizeLabel is null || _sizeLabel.Visibility != Visibility.Visible) return;
+        var content = _sizeLabelAnchor;
+        Canvas.SetLeft(_sizeLabel, content.X + content.Width / 2 - _sizeLabel.ActualWidth / 2);
+        Canvas.SetTop(_sizeLabel, Math.Max(14, content.Top - _sizeLabelPadding - 16) - _sizeLabel.ActualHeight / 2);
     }
 }

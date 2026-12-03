@@ -45,12 +45,31 @@ public enum ScreenshotUIElementPolicy {
         "AXStaticText"
     ]
 
+    /// True atomic leaf roles safe to treat as explored leaves without further
+    /// probing. Excludes catch-all containers (`AXSheet`, `AXPopover`, `AXDrawer`,
+    /// `AXLayoutArea`, `AXUnknown`) and wrapper-prone roles (`AXLink`, `AXImage`).
+    public static let atomicLeafRoles: Set<String> = [
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXPopUpButton",
+        "AXSlider",
+        "AXTextField",
+        "AXTextArea",
+        "AXComboBox",
+        "AXDisclosureTriangle",
+        "AXTab",
+        "AXMenuItem",
+        "AXStaticText"
+    ]
+
     public static let minimumElementSide = 6.0
     public static let maximumWindowAreaRatio = 0.92
     public static let maximumParentDepth = 12
     public static let maximumDescentDepth = 10
     public static let maximumDescentNodes = 32
     public static let maximumChildrenPerNode = 24
+    public static let maximumInspectedChildren = 96
     public static let maximumCandidates = 32
     public static let maximumDetectNanoseconds: UInt64 = 120_000_000
 
@@ -80,6 +99,10 @@ public enum ScreenshotUIElementPolicy {
         leafTextRoles.contains(role)
     }
 
+    public static func isAtomicLeafRole(_ role: String) -> Bool {
+        atomicLeafRoles.contains(role)
+    }
+
     public static func isWindowSized(_ rect: ScreenshotRect, in window: ScreenshotRect) -> Bool {
         guard window.area > 0 else { return true }
         return rect.area / window.area >= maximumWindowAreaRatio
@@ -88,7 +111,8 @@ public enum ScreenshotUIElementPolicy {
     public static func shouldDescend(role: String) -> Bool {
         switch role {
         case "AXWebArea", "AXGroup", "AXScrollArea", "AXSplitGroup",
-             "AXTable", "AXOutline", "AXList", "AXTabGroup", "AXColumn":
+             "AXTable", "AXOutline", "AXList", "AXTabGroup", "AXColumn",
+             "AXToolbar", "AXRow", "AXCell":
             return true
         default:
             return false

@@ -155,7 +155,7 @@ public class SettingsCodecTests
     [Fact]
     public void ScreenshotElementSnapDelayRoundTripsClampsAndPreservesSiblings()
     {
-        Assert.Equal(140, SettingsCodec.Decode(SettingsCodec.Parse("{}"u8.ToArray())).ScreenshotElementSnapDelayMs);
+        Assert.Equal(0, SettingsCodec.Decode(SettingsCodec.Parse("{}"u8.ToArray())).ScreenshotElementSnapDelayMs);
 
         var original = SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":260,"futureSnapKey":"keep"}}"""u8.ToArray());
         var decoded = SettingsCodec.Decode(original);
@@ -165,10 +165,13 @@ public class SettingsCodecTests
         Assert.Equal(320, saved["screenshotStyle"]!["elementSnapDelayMilliseconds"]!.GetValue<int>());
         Assert.Equal("keep", saved["screenshotStyle"]!["futureSnapKey"]!.GetValue<string>());
 
-        Assert.Equal(40, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":5}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
+        Assert.Equal(5, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":5}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
+        Assert.Equal(0, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":-30}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
+        // 老用户保存过的 140 原样保留，不擅自改成新默认值。
+        Assert.Equal(140, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":140}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
         Assert.Equal(1000, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":5000}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
-        Assert.Equal(140, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":"bad"}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
-        Assert.Equal(140, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":null}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
+        Assert.Equal(0, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":"bad"}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
+        Assert.Equal(0, SettingsCodec.Decode(SettingsCodec.Parse("""{"screenshotStyle":{"elementSnapDelayMilliseconds":null}}"""u8.ToArray())).ScreenshotElementSnapDelayMs);
     }
 
     [Fact]

@@ -92,11 +92,15 @@ public class CaptureElementsTests
     [Fact]
     public void ClampSnapDelayMsEnforcesBounds()
     {
-        Assert.Equal(140, CaptureElementPolicy.DefaultSnapDelayMs);
-        Assert.Equal(40, CaptureElementPolicy.ClampSnapDelayMs(0));
-        Assert.Equal(40, CaptureElementPolicy.ClampSnapDelayMs(39));
+        // 与 mac 一致：默认 0 ms 即时吸附，范围 0–1000 ms。
+        Assert.Equal(0, CaptureElementPolicy.DefaultSnapDelayMs);
+        Assert.Equal(0, CaptureElementPolicy.MinimumSnapDelayMs);
+        Assert.Equal(0, CaptureElementPolicy.ClampSnapDelayMs(-20));
+        Assert.Equal(0, CaptureElementPolicy.ClampSnapDelayMs(0));
+        Assert.Equal(39, CaptureElementPolicy.ClampSnapDelayMs(39));
         Assert.Equal(240, CaptureElementPolicy.ClampSnapDelayMs(240));
         Assert.Equal(1000, CaptureElementPolicy.ClampSnapDelayMs(5000));
+        Assert.InRange(CaptureElementPolicy.CoalesceIntervalMs, 16, 24);
     }
 
     [Fact]
@@ -183,5 +187,143 @@ public class CaptureElementsTests
         Assert.Equal(-1, acc.Consume(-60, 1.90));
         // 单次最多 2 级
         Assert.Equal(2, acc.Consume(480, 1.95));
+    }
+    [Fact]
+    public void HitChildrenMatchesDeepestChildAndChildRegionsInOnePass()
+    {
+        var window = new CaptureWindowInfo(1, 10, Window,
+        [
+            new CaptureChildWindow(11, -1, Window),
+            new CaptureChildWindow(12, 0, new CaptureRegion(150, 150, 300, 300)),
+            new CaptureChildWindow(13, 0, new CaptureRegion(150, 150, 500, 400)),
+            new CaptureChildWindow(14, 1, new CaptureRegion(200, 200, 80, 30)),
+        ]);
+        foreach (var (x, y) in new[] { (210.0, 210.0), (400.0, 400.0), (600.0, 500.0), (850.0, 650.0), (50.0, 50.0) })
+        {
+            var hit = CaptureElementPolicy.HitChildren(window, x, y);
+            var deepest = CaptureElementPolicy.DeepestChild(window, x, y);
+            Assert.Equal(deepest.Handle, hit.DeepestHandle);
+            Assert.Equal(deepest.Region, hit.DeepestRegion);
+            Assert.Equal(CaptureElementPolicy.ChildRegions(window, x, y), hit.Regions);
+        }
+        Assert.Equal([new CaptureRegion(150, 150, 300, 300), new CaptureRegion(200, 200, 80, 30)], CaptureElementPolicy.HitChildren(window, 210, 210).Regions);
+    }
+
+    [Fact]
+    public void UsableMinimumSideScalesWithDisplayDpi()
+    {
+        // 6 逻辑像素：100% 下 6 物理像素即可，200% 下需要 12 物理像素（与 mac 的 6pt 语义一致）。
+        var small = new CaptureRegion(200, 200, 10, 10);
+        Assert.Equal(small, CaptureElementPolicy.Usable(small, 205, 205, Window, 1.0));
+        Assert.Null(CaptureElementPolicy.Usable(small, 205, 205, Window, 2.0));
+        Assert.Equal(12, CaptureElementPolicy.MinimumElementSidePixels(2.0));
+        Assert.Equal(6, CaptureElementPolicy.MinimumElementSidePixels(0.5));
+        Assert.Equal(6, CaptureElementPolicy.MinimumElementSidePixels(double.NaN));
+    }
+
+    [Fact]
+    public void SnapHierarchyDedupTolerancesScaleWithDisplayDpi()
+    {
+        var screen = new CaptureRegion(0, 0, 3840, 2160);
+        var window = new CaptureRegion(100, 100, 2000, 1500);
+        var inner = new CaptureRegion(400, 400, 200, 100);
+        var outer = new CaptureRegion(394, 394, 212, 112); // 每边多 6 物理像素
+        var candidates = new[]
+        {
+            new CaptureElementCandidate(inner, CaptureElementKind.Preferred, 2),
+            new CaptureElementCandidate(outer, CaptureElementKind.Container, 1),
+        };
+        // 100%：6px > 4px 容差，算两级；200%：容差 8px，合成一级并保留可操作控件。
+        var regular = CaptureSnapHierarchy.Build(candidates, inner, [], window, screen, 1.0);
+        var hiDpi = CaptureSnapHierarchy.Build(candidates, inner, [], window, screen, 2.0);
+        Assert.Equal(4, regular.Count);
+        Assert.Equal(3, hiDpi.Count);
+        Assert.Equal(inner, hiDpi.Levels[0].Region);
+        Assert.Equal(0, hiDpi.SelectedIndex);
+    }
+
+    [Fact]
+    public void SnapHierarchyResortsAfterDedupAndPrefersPreferredRoleOnTies()
+    {
+        var screen = new CaptureRegion(0, 0, 1920, 1080);
+        var a = new CaptureRegion(300, 300, 100, 100);
+        var sameAsA = new CaptureRegion(300, 300, 100, 100);
+        var nearWindow = new CaptureRegion(102, 102, 796, 596);
+        var panel = new CaptureRegion(150, 150, 400, 300);
+        var candidates = new[]
+        {
+            new CaptureElementCandidate(sameAsA, CaptureElementKind.Container, 3),
+            new CaptureElementCandidate(a, CaptureElementKind.Preferred, 2),
+            new CaptureElementCandidate(nearWindow, CaptureElementKind.Container, 0),
+            new CaptureElementCandidate(panel, CaptureElementKind.Container, 1),
+        };
+        var hierarchy = CaptureSnapHierarchy.Build(candidates, null, [], Window, screen);
+        // 面积相同时可操作控件在前；近整窗容器并进窗口后，整体仍按面积从小到大，全屏在最后。
+        Assert.Equal(4, hierarchy.Count);
+        Assert.Equal(a, hierarchy.Levels[0].Region);
+        Assert.Equal(panel, hierarchy.Levels[1].Region);
+        Assert.Equal(CaptureSnapTargetKind.Window, hierarchy.Levels[2].Kind);
+        Assert.Equal(CaptureSnapTargetKind.FullScreen, hierarchy.Levels[3].Kind);
+        for (var i = 1; i < hierarchy.Count - 1; i++)
+            Assert.True((long)hierarchy.Levels[i - 1].Region.Width * hierarchy.Levels[i - 1].Region.Height <= (long)hierarchy.Levels[i].Region.Width * hierarchy.Levels[i].Region.Height);
+        // 没有首选元素时落在窗口一级。
+        Assert.Equal(2, hierarchy.SelectedIndex);
+    }
+
+    [Fact]
+    public void CaptureSnapMorphUsesTighterSpringMatchingMac()
+    {
+        Assert.Equal(0.11, CaptureSnapMorph.Response);
+        Assert.Equal(0.22, CaptureSnapMorph.MaximumSettleSeconds);
+        var morph = new CaptureSnapMorph();
+        morph.SetTarget(new CaptureSnapMorph.Target(0, 0, 100, 100, 0), 0, animationsEnabled: true);
+        morph.SetTarget(new CaptureSnapMorph.Target(500, 500, 100, 100, 0), 0, animationsEnabled: true);
+        var midway = morph.Evaluate(0.05)!.Value;
+        Assert.False(midway.Settled);
+        Assert.InRange(midway.X, 1, 499);
+        Assert.True(morph.Evaluate(0.221)!.Value.Settled);
+    }
+
+    [Theory]
+    [InlineData(50000, CaptureElementKind.Preferred)] // Button
+    [InlineData(50004, CaptureElementKind.Preferred)] // Edit
+    [InlineData(50005, CaptureElementKind.Preferred)] // Hyperlink
+    [InlineData(50007, CaptureElementKind.Preferred)] // ListItem
+    [InlineData(50020, CaptureElementKind.LeafText)]  // Text
+    [InlineData(50026, CaptureElementKind.Container)] // Group
+    [InlineData(50030, CaptureElementKind.Container)] // Document
+    [InlineData(50033, CaptureElementKind.Container)] // Pane
+    [InlineData(50032, CaptureElementKind.Ignored)]   // Window
+    [InlineData(50037, CaptureElementKind.Ignored)]   // TitleBar
+    [InlineData(50014, CaptureElementKind.Other)]     // ScrollBar
+    public void UiaControlTypesMapToMacRoleKinds(int controlType, CaptureElementKind kind) =>
+        Assert.Equal(kind, CaptureElementPolicy.KindForUiaControlType(controlType));
+
+    [Fact]
+    public void UiaLeafTypesStopDescentButCompositeItemsKeepGoing()
+    {
+        Assert.True(CaptureElementPolicy.IsLeafUiaControlType(50000));  // Button
+        Assert.True(CaptureElementPolicy.IsLeafUiaControlType(50020));  // Text
+        Assert.False(CaptureElementPolicy.IsLeafUiaControlType(50007)); // ListItem：里面可能还有按钮
+        Assert.False(CaptureElementPolicy.IsLeafUiaControlType(50029)); // DataItem
+        Assert.False(CaptureElementPolicy.IsLeafUiaControlType(50026)); // Group
+        // 回归（#16 非阻断 3）：网页里的 <a> 卡片、带标题的图片要继续往里找（对齐 mac）。
+        Assert.False(CaptureElementPolicy.IsLeafUiaControlType(50005)); // Hyperlink
+        Assert.False(CaptureElementPolicy.IsLeafUiaControlType(50006)); // Image
+        Assert.Equal(CaptureElementKind.Preferred, CaptureElementPolicy.KindForUiaControlType(50005));
+        Assert.Equal(CaptureElementKind.Preferred, CaptureElementPolicy.KindForUiaControlType(50006));
+    }
+
+    [Fact]
+    public void WindowClassHelpersRecognizeLazyAccessibilityAndRenderHosts()
+    {
+        Assert.True(CaptureElementPolicy.IsLazyAccessibilityWindowClass("Chrome_WidgetWin_1"));
+        Assert.True(CaptureElementPolicy.IsLazyAccessibilityWindowClass("MozillaWindowClass"));
+        Assert.False(CaptureElementPolicy.IsLazyAccessibilityWindowClass("Notepad"));
+        Assert.False(CaptureElementPolicy.IsLazyAccessibilityWindowClass(null));
+        Assert.True(CaptureElementPolicy.IsIgnoredChildWindowClass("Intermediate D3D Window"));
+        Assert.True(CaptureElementPolicy.IsIgnoredChildWindowClass("Windows.UI.Input.InputSite.WindowClass"));
+        Assert.True(CaptureElementPolicy.IsIgnoredChildWindowClass("Microsoft.UI.Content.DesktopChildSiteBridge"));
+        Assert.False(CaptureElementPolicy.IsIgnoredChildWindowClass("Chrome_RenderWidgetHostHWND"));
     }
 }

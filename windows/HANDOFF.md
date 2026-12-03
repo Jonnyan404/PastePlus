@@ -87,7 +87,7 @@
 
 | 现象 | 原因与做法 |
 | :--- | :--- |
-| 截图遮罩盖住全屏时，UIA `ElementFromPoint` 只能取到遮罩自己 | 按坐标找元素的 API 都先走 `WindowFromPoint`。改为用截图前的窗口快照找目标窗口，再对它 `AccessibleObjectFromWindow` + `accHitTest`（`CaptureElementDetector`）。跨进程无障碍调用可能被卡住的程序拖住，只能放后台线程并配合 `CoCancelCall` / 丢弃线程 |
+| 截图遮罩盖住全屏时，UIA `ElementFromPoint` 只能取到遮罩自己 | 按坐标找元素的 API 都先走 `WindowFromPoint`。改为用截图前的窗口快照找目标 HWND，再 `ElementFromHandleBuildCache` + `FindAllBuildCache`（CacheRequest 批量取 BoundingRectangle / ControlType / IsOffscreen，一个容器一次往返），结果写进会话空间缓存 `CaptureSpatialIndex`；UIA 拿不到树时退回 `AccessibleObjectFromWindow` + `accHitTest`（`CaptureElementDetector`）。跨进程调用放在 3 条按进程分派的 MTA 后台线程，UIA 连接 / 事务超时 150ms，MSAA 单次调用超 150ms 用 `CoCancelCall`，整次超 1.2s 丢弃线程并临时跳过该进程。CsWin32 `allowMarshaling:false` 生成的 UIA 结构体指针不经封送，AOT 安全；用到的方法要写进 `NativeMethods.json` 的 `preserveSigMethods` |
 | 开机自启后、或设置窗口开着时，快捷键呼出的面板拿不到键盘焦点，输入落在原窗口 | 前台锁拒绝激活。`WindowHelper.BringToForeground`：失败时临时 `AttachThreadInput` 到前台线程再 `SetForegroundWindow` |
 | 托盘气泡通知完全看不到 | 勿扰 / 专注模式下旧式 `NIF_INFO` 气泡直接被丢弃。改用 `AppNotificationManager`：**必须先订阅 `NotificationInvoked` 再 `Register`**；卸载钩子里 `UnregisterAll` |
 | 全新系统上更新签名校验失败（`libsodium` 加载不了） | NSec 的 libsodium.dll 依赖 VC++ 运行库。已换成纯托管的 BouncyCastle（密钥格式不变，有 RFC 8032 测试向量） |

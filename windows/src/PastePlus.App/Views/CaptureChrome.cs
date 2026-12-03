@@ -462,3 +462,96 @@ internal static class RoundedGeometry
         return geometry;
     }
 }
+
+/// <summary>
+/// 双缓冲的圆角环形几何（外框减内框，奇偶填充）。悬停吸附框每帧都在动，以前每帧新建一整套
+/// PathGeometry / PathFigure / 线段（二十来个 WinRT 对象）再换掉遮罩，UI 线程分配和 GC 跟着涨。
+/// 这里固定两份几何轮流用：改的永远是当前没挂在 Path 上的那份，改完再赋给 Path.Data，
+/// 属性一换 WinUI 必定重绘（不依赖已挂上的几何在原地改顶点后能否触发失效）；几何没变时什么都不做。
+/// 内框为空时把内框图形整个拿掉，不留 0×0 的退化闭合图形。
+/// </summary>
+internal sealed class MutableRingGeometry
+{
+    private readonly Buffer[] _buffers = [new(), new()];
+    private int _front = -1;
+    private (Rect Outer, double OuterRadius, Rect Inner, double InnerRadius, bool HasInner) _last;
+
+    /// <summary>最近一次更新后应该挂在 Path.Data 上的几何。</summary>
+    public PathGeometry? Current => _front >= 0 ? _buffers[_front].Geometry : null;
+
+    /// <summary>几何有变化时更新后台那份并返回 true，调用方随后把 <see cref="Current"/> 赋给 Path.Data。</summary>
+    public bool Update(Rect outer, double outerRadius, Rect inner, double innerRadius)
+    {
+        var hasInner = inner.Width > 0 && inner.Height > 0;
+        var key = (outer, Clamp(outerRadius, outer), hasInner ? inner : new Rect(0, 0, 0, 0), hasInner ? Clamp(innerRadius, inner) : 0, hasInner);
+        if (_front >= 0 && key == _last) return false;
+        _last = key;
+        var back = _front == 0 ? 1 : 0;
+        _buffers[back].Set(key.Item1, key.Item2, key.Item3, key.Item4, hasInner);
+        _front = back;
+        return true;
+    }
+
+    private static double Clamp(double radius, Rect rect) => Math.Max(0, Math.Min(radius, Math.Min(rect.Width, rect.Height) / 2));
+
+    private sealed class Buffer
+    {
+        private readonly RoundedFigure _outer = new();
+        private readonly RoundedFigure _inner = new();
+        private bool _innerAttached;
+
+        public Buffer()
+        {
+            Geometry = new PathGeometry { FillRule = FillRule.EvenOdd };
+            Geometry.Figures.Add(_outer.Figure);
+        }
+
+        public PathGeometry Geometry { get; }
+
+        public void Set(Rect outer, double outerRadius, Rect inner, double innerRadius, bool hasInner)
+        {
+            _outer.Set(outer, outerRadius);
+            if (hasInner)
+            {
+                _inner.Set(inner, innerRadius);
+                if (!_innerAttached) { Geometry.Figures.Add(_inner.Figure); _innerAttached = true; }
+            }
+            else if (_innerAttached)
+            {
+                Geometry.Figures.Remove(_inner.Figure);
+                _innerAttached = false;
+            }
+        }
+    }
+
+    /// <summary>四条边 + 四段圆角；圆角为 0 时圆弧两端重合，按规范不绘制。</summary>
+    private sealed class RoundedFigure
+    {
+        private readonly LineSegment[] _lines = [new(), new(), new(), new()];
+        private readonly ArcSegment[] _arcs = [new(), new(), new(), new()];
+
+        public RoundedFigure()
+        {
+            Figure = new PathFigure { IsClosed = true, IsFilled = true };
+            for (var index = 0; index < 4; index++)
+            {
+                _arcs[index].SweepDirection = SweepDirection.Clockwise;
+                Figure.Segments.Add(_lines[index]);
+                Figure.Segments.Add(_arcs[index]);
+            }
+        }
+
+        public PathFigure Figure { get; }
+
+        public void Set(Rect rect, double r)
+        {
+            var size = new Size(r, r);
+            Figure.StartPoint = new Point(rect.Left + r, rect.Top);
+            _lines[0].Point = new Point(rect.Right - r, rect.Top); _arcs[0].Point = new Point(rect.Right, rect.Top + r);
+            _lines[1].Point = new Point(rect.Right, rect.Bottom - r); _arcs[1].Point = new Point(rect.Right - r, rect.Bottom);
+            _lines[2].Point = new Point(rect.Left + r, rect.Bottom); _arcs[2].Point = new Point(rect.Left, rect.Bottom - r);
+            _lines[3].Point = new Point(rect.Left, rect.Top + r); _arcs[3].Point = new Point(rect.Left + r, rect.Top);
+            for (var index = 0; index < 4; index++) _arcs[index].Size = size;
+        }
+    }
+}

@@ -30,8 +30,116 @@ private struct ScreenshotStoredImage: @unchecked Sendable {
 }
 
 private struct ScreenshotWindowCandidate: Sendable {
+    let windowID: CGWindowID
     let rect: ScreenshotRect
     let processID: pid_t
+}
+
+/// Isolated hover presentation state for the `.selecting` phase so 60–120 Hz
+/// snap updates and spring morphs never invalidate `ScreenshotOverlayView`'s
+/// full-screen background `Image` or annotation chrome.
+@MainActor
+final class ScreenshotHoverState: ObservableObject {
+    private var morph = ScreenshotSnapMorph()
+    private var settleFallbackTask: Task<Void, Never>?
+    private var reduceMotion = false
+
+    @Published private(set) var snapTarget: ScreenshotHoverTarget?
+    @Published private(set) var snapLevelHint: String?
+    @Published private(set) var isAnimating = false
+
+    func setReduceMotion(_ value: Bool) {
+        guard reduceMotion != value else { return }
+        reduceMotion = value
+        if value, let target = snapTarget {
+            settleFallbackTask?.cancel()
+            settleFallbackTask = nil
+            morph.setTarget(target, at: ProcessInfo.processInfo.systemUptime, reduceMotion: true)
+            if isAnimating {
+                isAnimating = false
+            }
+        }
+    }
+
+    func setSnapTarget(_ target: ScreenshotHoverTarget?) {
+        guard snapTarget != target else { return }
+        snapTarget = target
+        settleFallbackTask?.cancel()
+        settleFallbackTask = nil
+
+        guard let target else {
+            morph.reset()
+            if isAnimating {
+                isAnimating = false
+            }
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        morph.setTarget(target, at: now, reduceMotion: reduceMotion)
+        if morph.evaluate(at: now)?.settled ?? true {
+            if isAnimating {
+                isAnimating = false
+            }
+            return
+        }
+
+        if !isAnimating {
+            isAnimating = true
+        }
+        let fallbackDelay = UInt64((ScreenshotSnapMorph.maximumSettleDuration + 0.02) * 1_000_000_000)
+        settleFallbackTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: fallbackDelay)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.settleFallbackTask = nil
+            if self.isAnimating {
+                self.isAnimating = false
+            }
+        }
+    }
+
+    func setSnapLevelHint(_ hint: String?) {
+        guard snapLevelHint != hint else { return }
+        snapLevelHint = hint
+    }
+
+    func sample() -> ScreenshotSnapMorph.Sample? {
+        morph.evaluate(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Stops `TimelineView(.animation)` on the next MainActor turn as soon as
+    /// `morph.evaluate` reports `settled == true`.
+    func notifySettledIfNeeded() {
+        guard isAnimating else { return }
+        settleFallbackTask?.cancel()
+        settleFallbackTask = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.isAnimating,
+               self.morph.evaluate(at: ProcessInfo.processInfo.systemUptime)?.settled ?? true {
+                self.isAnimating = false
+            }
+        }
+    }
+
+    func reset() {
+        settleFallbackTask?.cancel()
+        settleFallbackTask = nil
+        morph.reset()
+        if snapTarget != nil {
+            snapTarget = nil
+        }
+        if snapLevelHint != nil {
+            snapLevelHint = nil
+        }
+        if isAnimating {
+            isAnimating = false
+        }
+    }
 }
 
 @MainActor
@@ -127,13 +235,21 @@ final class ScreenshotCaptureController: ObservableObject {
     }
     /// 仅单击已有标注时刷新，避免新建或提交文字触发呼吸。
     @Published private(set) var annotationSelectionFeedbackID: UUID?
-    @Published var hoverWindow: ScreenshotRect?
+    /// Isolated observable state for `.selecting` hover highlight & morph.
+    let hoverState = ScreenshotHoverState()
+    var hoverWindow: ScreenshotRect?
     /// Accessibility element under the pointer while choosing a region.
-    @Published var hoverUIElement: ScreenshotRect?
+    var hoverUIElement: ScreenshotRect?
     /// Active hover snap target (element → window → fullScreen) shown in the overlay.
-    @Published private(set) var hoverSnapTarget: ScreenshotHoverTarget?
+    var hoverSnapTarget: ScreenshotHoverTarget? {
+        get { hoverState.snapTarget }
+        set { hoverState.setSnapTarget(newValue) }
+    }
     /// Transient pill label shown while stepping snap hierarchy via scroll wheel.
-    @Published private(set) var hoverSnapLevelHint: String?
+    var hoverSnapLevelHint: String? {
+        get { hoverState.snapLevelHint }
+        set { hoverState.setSnapLevelHint(newValue) }
+    }
     @Published var selection: ScreenshotRect?
     @Published var draftSelection: ScreenshotRect?
     @Published var draftAnnotation: ScreenshotAnnotation?
@@ -358,20 +474,39 @@ final class ScreenshotCaptureController: ObservableObject {
     static let rectangleCornerRadiusRange: ClosedRange<Double> = ScreenshotStyle.rectangleCornerRadiusRange
     static let contentPaddingRange: ClosedRange<Double> = 0...120
     static let defaultTextFontNormalized: Double = ScreenshotStyle.defaultTextFontNormalized
-    private var elementSnapDelayNanoseconds: UInt64 {
-        let ms = ScreenshotStyle.clampedElementSnapDelayMilliseconds(
+    private var configuredElementSnapDelayMilliseconds: Int {
+        ScreenshotStyle.clampedElementSnapDelayMilliseconds(
             appState?.settings.screenshotStyle.elementSnapDelayMilliseconds
                 ?? ScreenshotStyle.defaultElementSnapDelayMilliseconds
         )
-        return UInt64(ms) * 1_000_000
+    }
+    private var elementSnapDelayNanoseconds: UInt64 {
+        UInt64(configuredElementSnapDelayMilliseconds) * 1_000_000
     }
     private static let uiElementMovementThreshold: Double = 3
     private static let uiElementScrollLockedMovementThreshold: Double = 10
     private static let scrollHintHideDelayNanoseconds: UInt64 = 1_500_000_000
-    /// Electron enables complete AX ~2s after the first Manual/Enhanced write.
-    /// Detect only runs on pointer move, so a still pointer would never see the
-    /// tree unless we re-query once after that delay.
-    private static let uiElementWakeRetryNanoseconds: UInt64 = 2_100_000_000
+    /// Leading-edge / latest-wins coalescing window when `elementSnapDelayMilliseconds == 0`.
+    private static let uiElementCoalesceIntervalNanoseconds: UInt64 = 20_000_000
+    /// Progressive zero-delay wake retries (300 ms → 800 ms → 1800 ms) triggered
+    /// only when Chromium/Electron AX wake was freshly issued.
+    private static let uiElementWakeRetryDelaysNanoseconds: [UInt64] = [
+        300_000_000,
+        500_000_000,
+        1_000_000_000
+    ]
+
+    private enum CursorKind: Equatable {
+        case arrow
+        case crosshair
+        case eyedropper
+        case openHand
+        case closedHand
+        case resizeLeftRight
+        case resizeUpDown
+        case resizeNWSE
+        case resizeNESW
+    }
 
     private weak var appState: AppState?
     private var panel: ScreenshotOverlayPanel?
@@ -388,9 +523,18 @@ final class ScreenshotCaptureController: ObservableObject {
     private var localKeyMonitor: Any?
     private var localMouseMonitor: Any?
     private var uiElementDetectionTask: Task<Void, Never>?
+    private var uiElementCancellation: ScreenshotUIElementDetector.CancellationFlag?
+    private var inFlightProbeWindowID: CGWindowID?
+    private var lastProbeDispatchUptime: UInt64 = 0
+    private var pendingCoalescedLocation: NSPoint?
+    private var coalescedFlushTask: Task<Void, Never>?
     private var uiElementWakeRetryTask: Task<Void, Never>?
     private var uiElementDetectionRequestID = UUID()
     private var uiElementCandidatePoint: NSPoint?
+    private var currentHoverWindowID: CGWindowID?
+    private var spatialIndex = ScreenshotSpatialIndex()
+    private var axSessionContext: ScreenshotUIElementDetector.SessionContext = .empty
+    private var activeCursorKind: CursorKind?
     private var pointerMovementGeneration = 0
     private var uiElementAutoSelectionSuppressed = false
     private var hoverSnapHierarchy: ScreenshotSnapHierarchy = .empty
@@ -486,6 +630,18 @@ final class ScreenshotCaptureController: ObservableObject {
         screenPreviewImage = nsImage(from: cgImage, screenFrame: screen.frame)
         windowCandidates = collectWindowCandidates(on: screen)
         windows = windowCandidates.map(\.rect)
+        spatialIndex.reset(
+            windows: windowCandidates.map {
+                ScreenshotSpatialIndex.WindowEntry(
+                    windowID: $0.windowID,
+                    rect: $0.rect,
+                    processID: $0.processID
+                )
+            }
+        )
+        axSessionContext = ScreenshotUIElementDetector.makeSessionContext(
+            for: windowCandidates.map(\.processID)
+        )
         // Copy settings style so in-session slider edits are used for preview AND export.
         applySessionStyle(appState?.settings.screenshotStyle ?? .default)
         phase = .selecting
@@ -496,12 +652,18 @@ final class ScreenshotCaptureController: ObservableObject {
         draftSelection = nil
         draftAnnotation = nil
         textDraft = nil
+        activeCursorKind = nil
         resetUIElementRecognition()
-        hoverWindow = ScreenshotWindowHitTest.windowUnderPoint(
-            x: Double(mouse.x),
-            y: Double(mouse.y),
-            windows: windows
-        )
+        let initialWindow = spatialIndex.window(atX: Double(mouse.x), y: Double(mouse.y))
+        if let initialWindow {
+            ScreenshotUIElementDetector.prewarmManualWakeIfNeeded(
+                processID: initialWindow.processID,
+                sessionContext: axSessionContext,
+                generation: ScreenshotUIElementDetector.currentWakeGeneration()
+            )
+        }
+        currentHoverWindowID = initialWindow?.windowID
+        hoverWindow = initialWindow?.rect
         hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
             candidates: [],
             preferredRect: nil,
@@ -513,7 +675,9 @@ final class ScreenshotCaptureController: ObservableObject {
             window: hoverWindow,
             screenBounds: screenBoundsRect
         )
-        hoverTarget = .none
+        if hoverTarget != .none {
+            hoverTarget = .none
+        }
         isDraggingMove = false
         dragSession = nil
         isPickingColor = false
@@ -540,9 +704,11 @@ final class ScreenshotCaptureController: ObservableObject {
         )
         panel.show()
         installMonitors()
+        // Always start initial element detection at t=0 with zero dwell.
         scheduleUIElementDetection(
             at: mouse,
-            movementGeneration: pointerMovementGeneration
+            movementGeneration: pointerMovementGeneration,
+            delayNanoseconds: 0
         )
         // Prefer key focus without a full app-activation flash when possible.
         if NSApp.isActive {
@@ -881,7 +1047,7 @@ final class ScreenshotCaptureController: ObservableObject {
         case .idle:
             startOCRRecognition()
         }
-        NSCursor.arrow.set()
+        setCursor(.arrow)
     }
 
     func closeOCR() {
@@ -1410,8 +1576,10 @@ final class ScreenshotCaptureController: ObservableObject {
         }
 
         if isOCRPresented {
-            hoverTarget = .none
-            NSCursor.arrow.set()
+            if hoverTarget != .none {
+                hoverTarget = .none
+            }
+            setCursor(.arrow)
             return
         }
 
@@ -1419,39 +1587,30 @@ final class ScreenshotCaptureController: ObservableObject {
         case .selecting:
             guard dragSession == nil else { return }
             pointerMovementGeneration += 1
-            hoverTarget = .none
+            if hoverTarget != .none {
+                hoverTarget = .none
+            }
             applyCursor(for: .none, dragging: false)
-            let movementThreshold = isScrollLevelLocked
-                ? Self.uiElementScrollLockedMovementThreshold
-                : Self.uiElementMovementThreshold
-            if let candidatePoint = uiElementCandidatePoint,
+            if isScrollLevelLocked,
+               let candidatePoint = uiElementCandidatePoint,
                hypot(
                    Double(location.x - candidatePoint.x),
                    Double(location.y - candidatePoint.y)
-               ) <= movementThreshold,
+               ) <= Self.uiElementScrollLockedMovementThreshold,
                hoverSnapTarget?.rect.contains(x: x, y: y) == true {
                 return
             }
-            // Keep hoverSnapTarget visually steady while the pointer moves
-            // until the next dwell commits its replacement.
             clearScrollSnapState()
-            hasDetectedElementsForCurrentPoint = false
-            hoverSnapHierarchy = .empty
-            invalidateUIElementCandidate(
-                suppress: false,
-                preserveSuggestion: true
-            )
-            scheduleUIElementDetection(
-                at: location,
-                movementGeneration: pointerMovementGeneration
-            )
+            handleSelectingPointerMove(to: location)
 
         case .annotating:
             guard dragSession == nil else { return }
             // Keep system pointer over toolbar chrome (approx. band below selection).
             if isPointerOverAnnotationChrome(x: x, y: y) {
-                hoverTarget = .none
-                NSCursor.arrow.set()
+                if hoverTarget != .none {
+                    hoverTarget = .none
+                }
+                setCursor(.arrow)
                 return
             }
             updateAnnotatingHover(x: x, y: y)
@@ -1672,19 +1831,8 @@ final class ScreenshotCaptureController: ObservableObject {
             let distance = hypot(x - start.x, y - start.y)
             if distance < 4 {
                 draftSelection = nil
-                if let target = hoverSnapTarget,
-                   isStableUIElementCandidate(target.rect, at: location) {
+                if let target = resolveCommitTarget(at: location, fallbackPoint: NSPoint(x: start.x, y: start.y)) {
                     selectWindow(target.rect)
-                } else if let fallback = ScreenshotHoverPolicy.resolve(
-                    element: nil,
-                    window: ScreenshotWindowHitTest.windowUnderPoint(
-                        x: start.x,
-                        y: start.y,
-                        windows: windows
-                    ),
-                    screenBounds: screenBoundsRect
-                ) {
-                    selectWindow(fallback.rect)
                 }
             } else {
                 confirmSelectionFromDrag()
@@ -1952,11 +2100,7 @@ final class ScreenshotCaptureController: ObservableObject {
                 return true
             }
             if phase == .selecting,
-               let target = hoverSnapTarget ?? ScreenshotHoverPolicy.resolve(
-                   element: hoverUIElement,
-                   window: hoverWindow,
-                   screenBounds: screenBoundsRect
-               ) {
+               let target = resolveCommitTarget(at: NSEvent.mouseLocation) {
                 selectWindow(target.rect)
                 return true
             }
@@ -3246,6 +3390,282 @@ final class ScreenshotCaptureController: ObservableObject {
         hoverSnapLevelHint = nil
     }
 
+    private func cancelInFlightElementDetection(clearWakeRetry: Bool = false) {
+        uiElementCancellation?.cancel()
+        uiElementCancellation = nil
+        uiElementDetectionTask?.cancel()
+        uiElementDetectionTask = nil
+        inFlightProbeWindowID = nil
+        pendingCoalescedLocation = nil
+        coalescedFlushTask?.cancel()
+        coalescedFlushTask = nil
+        uiElementDetectionRequestID = UUID()
+        if clearWakeRetry {
+            uiElementWakeRetryTask?.cancel()
+            uiElementWakeRetryTask = nil
+        }
+    }
+
+    private func handleSelectingPointerMove(to location: NSPoint) {
+        let x = Double(location.x)
+        let y = Double(location.y)
+
+        guard let query = spatialIndex.query(atX: x, y: y) else {
+            // Empty desktop: update synchronously to fullScreen with zero AX IPC.
+            cancelInFlightElementDetection(clearWakeRetry: true)
+            currentHoverWindowID = nil
+            hoverWindow = nil
+            hoverUIElement = nil
+            hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+                candidates: [],
+                preferredRect: nil,
+                windowRect: nil,
+                screenBounds: screenBoundsRect
+            )
+            hasDetectedElementsForCurrentPoint = true
+            uiElementCandidatePoint = location
+            hoverSnapTarget = hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+                element: nil,
+                window: nil,
+                screenBounds: screenBoundsRect
+            )
+            return
+        }
+
+        let window = query.window
+        let windowChanged = currentHoverWindowID != window.windowID
+        let delayMs = configuredElementSnapDelayMilliseconds
+
+        if delayMs == 0 {
+            if query.hitExploredLeaf {
+                cancelInFlightElementDetection(clearWakeRetry: true)
+                commitSpatialQuery(query, at: location)
+                return
+            }
+
+            if windowChanged {
+                // Window boundary transitions always update synchronously (<1 ms).
+                uiElementWakeRetryTask?.cancel()
+                uiElementWakeRetryTask = nil
+                if inFlightProbeWindowID != window.windowID {
+                    cancelInFlightElementDetection(clearWakeRetry: false)
+                }
+                currentHoverWindowID = window.windowID
+                hoverWindow = window.rect
+                hoverUIElement = query.preferred
+                hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+                    candidates: query.candidates,
+                    preferredRect: query.preferred,
+                    windowRect: window.rect,
+                    screenBounds: screenBoundsRect
+                )
+                hoverSnapTarget = hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+                    element: query.preferred,
+                    window: window.rect,
+                    screenBounds: screenBoundsRect
+                )
+            }
+
+            hasDetectedElementsForCurrentPoint = false
+            uiElementCandidatePoint = nil
+            scheduleCoalescedElementDetection(at: location, window: window)
+            return
+        }
+
+        // Configured dwell delay > 0 ms:
+        // Window boundary transitions still update immediately so the highlight
+        // is never stuck on an old window, while fine-element switching honors
+        // the trailing-edge delay (hitting spatial cache in <0.1 ms when firing).
+        if windowChanged {
+            cancelInFlightElementDetection(clearWakeRetry: true)
+            currentHoverWindowID = window.windowID
+            hoverWindow = window.rect
+            hoverUIElement = nil
+            hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+                candidates: [],
+                preferredRect: nil,
+                windowRect: window.rect,
+                screenBounds: screenBoundsRect
+            )
+            hoverSnapTarget = hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+                element: nil,
+                window: window.rect,
+                screenBounds: screenBoundsRect
+            )
+        } else if query.hitExploredLeaf,
+                  hoverSnapTarget?.rect.contains(x: x, y: y) == true,
+                  query.preferred == hoverUIElement {
+            // Staying inside the exact same explored element — zero churn.
+            uiElementCandidatePoint = location
+            return
+        }
+
+        hasDetectedElementsForCurrentPoint = false
+        hoverSnapHierarchy = .empty
+        invalidateUIElementCandidate(suppress: false, preserveSuggestion: true)
+        scheduleUIElementDetection(
+            at: location,
+            movementGeneration: pointerMovementGeneration,
+            delayNanoseconds: UInt64(delayMs) * 1_000_000
+        )
+    }
+
+    private func commitSpatialQuery(
+        _ query: ScreenshotSpatialIndex.QueryResult,
+        at location: NSPoint
+    ) {
+        currentHoverWindowID = query.window.windowID
+        hoverWindow = query.window.rect
+        hoverUIElement = query.preferred
+        hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+            candidates: query.candidates,
+            preferredRect: query.preferred,
+            windowRect: query.window.rect,
+            screenBounds: screenBoundsRect
+        )
+        hasDetectedElementsForCurrentPoint = true
+        uiElementCandidatePoint = location
+        hoverSnapTarget = hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+            element: query.preferred,
+            window: query.window.rect,
+            screenBounds: screenBoundsRect
+        )
+    }
+
+    private func scheduleCoalescedElementDetection(
+        at location: NSPoint,
+        window: ScreenshotSpatialIndex.WindowEntry
+    ) {
+        guard phase == .selecting,
+              dragSession == nil,
+              !uiElementAutoSelectionSuppressed else {
+            return
+        }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = now &- lastProbeDispatchUptime
+        if uiElementDetectionTask == nil && elapsed >= Self.uiElementCoalesceIntervalNanoseconds {
+            pendingCoalescedLocation = nil
+            coalescedFlushTask?.cancel()
+            coalescedFlushTask = nil
+            lastProbeDispatchUptime = now
+            launchElementProbe(
+                at: location,
+                window: window,
+                movementGeneration: pointerMovementGeneration,
+                pendingScrollStep: 0,
+                coalescingMode: true
+            )
+            return
+        }
+
+        // Latest-wins: keep only the newest pointer location.
+        pendingCoalescedLocation = location
+        guard uiElementDetectionTask == nil, coalescedFlushTask == nil else {
+            return
+        }
+        let remaining = Self.uiElementCoalesceIntervalNanoseconds > elapsed
+            ? (Self.uiElementCoalesceIntervalNanoseconds &- elapsed)
+            : 0
+        let sessionID = captureSessionID
+        coalescedFlushTask = Task { @MainActor [weak self] in
+            if remaining > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: remaining)
+                } catch {
+                    return
+                }
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.phase == .selecting,
+                  self.dragSession == nil,
+                  self.captureSessionID == sessionID,
+                  !self.isScrollLevelLocked,
+                  !self.uiElementAutoSelectionSuppressed else {
+                return
+            }
+            self.coalescedFlushTask = nil
+            self.flushPendingCoalescedLocation()
+        }
+    }
+
+    private func flushPendingCoalescedLocation() {
+        guard uiElementDetectionTask == nil,
+              let location = pendingCoalescedLocation else {
+            return
+        }
+        pendingCoalescedLocation = nil
+        let x = Double(location.x)
+        let y = Double(location.y)
+        guard let query = spatialIndex.query(atX: x, y: y) else {
+            currentHoverWindowID = nil
+            hoverWindow = nil
+            hoverUIElement = nil
+            hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+                candidates: [],
+                preferredRect: nil,
+                windowRect: nil,
+                screenBounds: screenBoundsRect
+            )
+            hasDetectedElementsForCurrentPoint = true
+            uiElementCandidatePoint = location
+            hoverSnapTarget = hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+                element: nil,
+                window: nil,
+                screenBounds: screenBoundsRect
+            )
+            return
+        }
+        if query.hitExploredLeaf {
+            commitSpatialQuery(query, at: location)
+            return
+        }
+        lastProbeDispatchUptime = DispatchTime.now().uptimeNanoseconds
+        launchElementProbe(
+            at: location,
+            window: query.window,
+            movementGeneration: pointerMovementGeneration,
+            pendingScrollStep: 0,
+            coalescingMode: true
+        )
+    }
+
+    private func resolveCommitTarget(
+        at location: NSPoint,
+        fallbackPoint: NSPoint? = nil
+    ) -> ScreenshotHoverTarget? {
+        let point = fallbackPoint ?? location
+        if let target = hoverSnapTarget {
+            if isScrollLevelLocked {
+                return target
+            }
+            if isStableUIElementCandidate(target.rect, at: location) {
+                return target
+            }
+            if target.kind == .fullScreen,
+               spatialIndex.window(atX: Double(point.x), y: Double(point.y)) == nil {
+                return target
+            }
+        }
+        if let query = spatialIndex.query(atX: Double(point.x), y: Double(point.y)) {
+            return ScreenshotHoverPolicy.resolve(
+                element: query.hitExploredLeaf ? query.preferred : nil,
+                window: query.window.rect,
+                screenBounds: screenBoundsRect
+            )
+        }
+        return ScreenshotHoverPolicy.resolve(
+            element: nil,
+            window: ScreenshotWindowHitTest.windowUnderPoint(
+                x: Double(point.x),
+                y: Double(point.y),
+                windows: windows
+            ),
+            screenBounds: screenBoundsRect
+        )
+    }
+
     private func commitCurrentHierarchyTarget(showHint: Bool) {
         guard let target = hoverSnapHierarchy.current else { return }
         hoverSnapTarget = target
@@ -3292,31 +3712,36 @@ final class ScreenshotCaptureController: ObservableObject {
         )
         guard steps != 0 else { return }
 
-        // Cancel pending dwell & wake-retry so auto-detection cannot overwrite manual scroll scope.
-        uiElementDetectionTask?.cancel()
-        uiElementDetectionTask = nil
-        uiElementWakeRetryTask?.cancel()
-        uiElementWakeRetryTask = nil
-        uiElementDetectionRequestID = UUID()
+        // Cancel pending dwell, coalesced flush & wake-retry so auto-detection
+        // cannot overwrite the user's manual scroll scope.
+        cancelInFlightElementDetection(clearWakeRetry: true)
 
         let x = Double(location.x)
         let y = Double(location.y)
-        let windowUnderPointer = ScreenshotWindowHitTest.windowUnderPoint(x: x, y: y, windows: windows)
+        let cachedQuery = spatialIndex.query(atX: x, y: y)
 
         if hoverSnapHierarchy.levels.isEmpty {
             hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
-                candidates: [],
-                preferredRect: hoverUIElement,
-                windowRect: windowUnderPointer,
+                candidates: cachedQuery?.candidates ?? [],
+                preferredRect: cachedQuery?.preferred ?? hoverUIElement,
+                windowRect: cachedQuery?.window.rect,
                 screenBounds: screenBoundsRect
             )
+            if cachedQuery?.hitExploredLeaf == true {
+                hasDetectedElementsForCurrentPoint = true
+            }
         }
 
-        let needsImmediateDetection = steps < 0
-            && !hasDetectedElementsForCurrentPoint
-            && windowCandidates.contains(where: { $0.rect.contains(x: x, y: y) })
-
         let stepped = hoverSnapHierarchy.step(by: steps)
+        // Only trigger an immediate cold element probe when stepping deeper
+        // could not advance (`!stepped`) and elements have not yet been probed.
+        // If stepping down from fullScreen -> window already succeeded, keep
+        // the user's chosen window level instead of overwriting it with an element.
+        let needsImmediateDetection = steps < 0
+            && !stepped
+            && !hasDetectedElementsForCurrentPoint
+            && cachedQuery != nil
+
         isScrollLevelLocked = true
         uiElementCandidatePoint = location
 
@@ -3330,23 +3755,21 @@ final class ScreenshotCaptureController: ObservableObject {
                 at: location,
                 movementGeneration: pointerMovementGeneration,
                 delayNanoseconds: 0,
-                pendingScrollStep: stepped ? 0 : steps
+                pendingScrollStep: steps
             )
         }
     }
 
     private func resetUIElementRecognition() {
-        uiElementDetectionTask?.cancel()
-        uiElementDetectionTask = nil
-        uiElementWakeRetryTask?.cancel()
-        uiElementWakeRetryTask = nil
-        uiElementDetectionRequestID = UUID()
+        cancelInFlightElementDetection(clearWakeRetry: true)
         uiElementCandidatePoint = nil
+        currentHoverWindowID = nil
         hoverUIElement = nil
-        hoverSnapTarget = nil
+        hoverState.reset()
         hoverSnapHierarchy = .empty
         hasDetectedElementsForCurrentPoint = false
         clearScrollSnapState()
+        lastProbeDispatchUptime = 0
         pointerMovementGeneration = 0
         uiElementAutoSelectionSuppressed = false
     }
@@ -3355,9 +3778,7 @@ final class ScreenshotCaptureController: ObservableObject {
         suppress: Bool,
         preserveSuggestion: Bool = false
     ) {
-        uiElementDetectionTask?.cancel()
-        uiElementDetectionTask = nil
-        uiElementDetectionRequestID = UUID()
+        cancelInFlightElementDetection(clearWakeRetry: suppress)
         uiElementCandidatePoint = nil
         if !preserveSuggestion {
             hoverUIElement = nil
@@ -3369,8 +3790,6 @@ final class ScreenshotCaptureController: ObservableObject {
         if suppress {
             clearScrollSnapState()
             uiElementAutoSelectionSuppressed = true
-            uiElementWakeRetryTask?.cancel()
-            uiElementWakeRetryTask = nil
         }
     }
 
@@ -3398,8 +3817,7 @@ final class ScreenshotCaptureController: ObservableObject {
         delayNanoseconds overrideDelay: UInt64? = nil,
         pendingScrollStep: Int = 0
     ) {
-        uiElementDetectionTask?.cancel()
-        uiElementDetectionTask = nil
+        cancelInFlightElementDetection(clearWakeRetry: false)
         guard phase == .selecting,
               dragSession == nil,
               uiElementCandidatePoint == nil,
@@ -3407,23 +3825,54 @@ final class ScreenshotCaptureController: ObservableObject {
             return
         }
 
+        let delayNanoseconds = overrideDelay ?? elementSnapDelayNanoseconds
+        if delayNanoseconds == 0 {
+            let x = Double(location.x)
+            let y = Double(location.y)
+            guard let query = spatialIndex.query(atX: x, y: y) else {
+                currentHoverWindowID = nil
+                hoverUIElement = nil
+                hoverWindow = nil
+                hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+                    candidates: [],
+                    preferredRect: nil,
+                    windowRect: nil,
+                    screenBounds: screenBoundsRect
+                )
+                hasDetectedElementsForCurrentPoint = true
+                hoverSnapTarget = hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+                    element: nil,
+                    window: nil,
+                    screenBounds: screenBoundsRect
+                )
+                uiElementCandidatePoint = location
+                return
+            }
+            if query.hitExploredLeaf && pendingScrollStep == 0 {
+                commitSpatialQuery(query, at: location)
+                return
+            }
+            lastProbeDispatchUptime = DispatchTime.now().uptimeNanoseconds
+            launchElementProbe(
+                at: location,
+                window: query.window,
+                movementGeneration: movementGeneration,
+                pendingScrollStep: pendingScrollStep,
+                coalescingMode: pendingScrollStep == 0 && configuredElementSnapDelayMilliseconds == 0
+            )
+            return
+        }
+
         let requestID = UUID()
         uiElementDetectionRequestID = requestID
         let sessionID = captureSessionID
-        let delayNanoseconds = overrideDelay ?? elementSnapDelayNanoseconds
-        let screenTop = Double(
-            NSScreen.screens.first?.frame.maxY ?? screenFrame.maxY
-        )
         let bounds = screenBoundsRect
-        let point = CGPoint(x: location.x, y: location.y)
 
         uiElementDetectionTask = Task { @MainActor [weak self] in
-            if delayNanoseconds > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: delayNanoseconds)
-                } catch {
-                    return
-                }
+            do {
+                try await Task.sleep(nanoseconds: delayNanoseconds)
+            } catch {
+                return
             }
             guard let self,
                   !Task.isCancelled,
@@ -3436,10 +3885,11 @@ final class ScreenshotCaptureController: ObservableObject {
                 return
             }
 
-            guard let window = self.windowCandidates.first(where: {
-                $0.rect.contains(x: Double(location.x), y: Double(location.y))
-            }) else {
+            let x = Double(location.x)
+            let y = Double(location.y)
+            guard let query = self.spatialIndex.query(atX: x, y: y) else {
                 self.uiElementDetectionTask = nil
+                self.currentHoverWindowID = nil
                 self.hoverUIElement = nil
                 self.hoverWindow = nil
                 self.hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
@@ -3458,41 +3908,169 @@ final class ScreenshotCaptureController: ObservableObject {
                 return
             }
 
-            let windowRect = window.rect
-            let processID = window.processID
-
-            // Sample before Task.detached. Restore (Esc / confirm / snapshot)
-            // can bump generation while AX work is in flight; detect must not
-            // re-sample the new generation and re-arm Chromium AX.
-            let generation = ScreenshotUIElementDetector.currentWakeGeneration()
-            let detection = await Task.detached(priority: .userInitiated) {
-                ScreenshotUIElementDetector.detectCandidates(
-                    at: point,
-                    processID: processID,
-                    accessibilityScreenTop: screenTop,
-                    windowRect: windowRect,
-                    screenBounds: bounds,
-                    generation: generation
-                )
-            }.value
-
-            guard !Task.isCancelled,
-                  self.phase == .selecting,
-                  self.dragSession == nil,
-                  self.captureSessionID == sessionID,
-                  self.uiElementDetectionRequestID == requestID,
-                  self.pointerMovementGeneration == movementGeneration,
-                  !self.uiElementAutoSelectionSuppressed else {
+            // Tier-0 spatial cache hit after dwell (<0.1 ms, 0 AX IPCs).
+            if query.hitExploredLeaf && pendingScrollStep == 0 {
+                self.uiElementDetectionTask = nil
+                self.commitSpatialQuery(query, at: location)
                 return
             }
 
             self.uiElementDetectionTask = nil
-            self.hoverWindow = windowRect
-            self.hoverUIElement = detection.preferred
+            self.lastProbeDispatchUptime = DispatchTime.now().uptimeNanoseconds
+            self.launchElementProbe(
+                at: location,
+                window: query.window,
+                movementGeneration: movementGeneration,
+                pendingScrollStep: pendingScrollStep,
+                coalescingMode: false
+            )
+        }
+    }
+
+    private func launchElementProbe(
+        at location: NSPoint,
+        window: ScreenshotSpatialIndex.WindowEntry,
+        movementGeneration: Int,
+        pendingScrollStep: Int,
+        coalescingMode: Bool
+    ) {
+        let requestID = UUID()
+        uiElementDetectionRequestID = requestID
+        let sessionID = captureSessionID
+        let screenTop = Double(
+            NSScreen.screens.first?.frame.maxY ?? screenFrame.maxY
+        )
+        let bounds = screenBoundsRect
+        let point = CGPoint(x: location.x, y: location.y)
+        let context = axSessionContext
+        let cancellation = ScreenshotUIElementDetector.CancellationFlag()
+        uiElementCancellation = cancellation
+        inFlightProbeWindowID = window.windowID
+
+        // Sample before background dispatch. Restore (Esc / confirm / snapshot)
+        // can bump generation while AX work is in flight; detect must not
+        // re-sample the new generation and re-arm Chromium AX.
+        let generation = ScreenshotUIElementDetector.currentWakeGeneration()
+
+        uiElementDetectionTask = Task { @MainActor [weak self] in
+            let detection = await ScreenshotUIElementDetector.detectCandidatesAsync(
+                at: point,
+                processID: window.processID,
+                accessibilityScreenTop: screenTop,
+                windowRect: window.rect,
+                screenBounds: bounds,
+                generation: generation,
+                sessionContext: context,
+                cancellation: cancellation
+            )
+
+            guard let self,
+                  self.captureSessionID == sessionID,
+                  self.phase == .selecting else {
+                return
+            }
+
+            // Opportunistically retain all discovered rects (ancestors + siblings)
+            // even if the pointer moved while the probe was in flight. Only record
+            // an `exploredPoint` when the probe completed cleanly without hitting
+            // budget/cap/timeout.
+            if !detection.timedOut && !cancellation.isCancelled {
+                let recordExploredPoint: (x: Double, y: Double)? = {
+                    if detection.isIncomplete {
+                        return nil
+                    }
+                    if detection.didTriggerWake && detection.preferred == nil {
+                        return nil
+                    }
+                    if detection.exploredLeafRect != nil {
+                        return nil
+                    }
+                    return (x: Double(location.x), y: Double(location.y))
+                }()
+                self.spatialIndex.insert(
+                    elements: detection.discoveredElements,
+                    forWindowID: window.windowID,
+                    exploredPoint: recordExploredPoint
+                )
+            }
+
+            let isCurrentRequest = self.uiElementDetectionRequestID == requestID
+            if isCurrentRequest {
+                self.uiElementDetectionTask = nil
+                self.uiElementCancellation = nil
+                self.inFlightProbeWindowID = nil
+            }
+
+            guard !Task.isCancelled,
+                  isCurrentRequest,
+                  self.dragSession == nil,
+                  !self.uiElementAutoSelectionSuppressed else {
+                return
+            }
+
+            // Always drain any queued latest-wins move that arrived while this
+            // probe was in flight (regardless of `coalescingMode`), so a move
+            // overlapping `beginCapture` or a scroll-triggered probe is never orphaned.
+            if self.pendingCoalescedLocation != nil,
+               !self.isScrollLevelLocked,
+               pendingScrollStep == 0 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let elapsed = now &- self.lastProbeDispatchUptime
+                if let latest = self.pendingCoalescedLocation,
+                   let latestQuery = self.spatialIndex.query(atX: Double(latest.x), y: Double(latest.y)),
+                   latestQuery.hitExploredLeaf {
+                    self.pendingCoalescedLocation = nil
+                    self.commitSpatialQuery(latestQuery, at: latest)
+                    return
+                }
+                if elapsed >= Self.uiElementCoalesceIntervalNanoseconds {
+                    self.flushPendingCoalescedLocation()
+                } else if self.coalescedFlushTask == nil {
+                    let remaining = Self.uiElementCoalesceIntervalNanoseconds &- elapsed
+                    self.coalescedFlushTask = Task { @MainActor [weak self] in
+                        do {
+                            try await Task.sleep(nanoseconds: remaining)
+                        } catch {
+                            return
+                        }
+                        guard let self,
+                              !Task.isCancelled,
+                              self.phase == .selecting,
+                              self.dragSession == nil,
+                              self.captureSessionID == sessionID,
+                              !self.isScrollLevelLocked,
+                              !self.uiElementAutoSelectionSuppressed else {
+                            return
+                        }
+                        self.coalescedFlushTask = nil
+                        self.flushPendingCoalescedLocation()
+                    }
+                }
+                return
+            }
+
+            // Respect pointer movement generation in non-coalescing mode, and
+            // never overwrite an active scroll-lock unless servicing a scroll step.
+            if !coalescingMode && self.pointerMovementGeneration != movementGeneration {
+                return
+            }
+            if self.isScrollLevelLocked && pendingScrollStep == 0 {
+                return
+            }
+
+            let mergedQuery = self.spatialIndex.query(atX: Double(location.x), y: Double(location.y))
+            let finalCandidates = (mergedQuery?.candidates.isEmpty == false)
+                ? mergedQuery!.candidates
+                : detection.candidates
+            let finalPreferred = detection.preferred ?? mergedQuery?.preferred
+
+            self.currentHoverWindowID = window.windowID
+            self.hoverWindow = window.rect
+            self.hoverUIElement = finalPreferred
             self.hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
-                candidates: detection.candidates,
-                preferredRect: detection.preferred,
-                windowRect: windowRect,
+                candidates: finalCandidates,
+                preferredRect: finalPreferred,
+                windowRect: window.rect,
                 screenBounds: bounds
             )
             self.hasDetectedElementsForCurrentPoint = true
@@ -3510,19 +4088,19 @@ final class ScreenshotCaptureController: ObservableObject {
                 self.commitCurrentHierarchyTarget(showHint: true)
             } else {
                 self.hoverSnapTarget = self.hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
-                    element: detection.preferred,
-                    window: windowRect,
+                    element: finalPreferred,
+                    window: window.rect,
                     screenBounds: bounds
                 )
             }
 
-            if detection.preferred == nil && pendingScrollStep == 0 {
-                self.scheduleElectronWakeRetryIfNeeded()
+            if finalPreferred == nil && detection.didTriggerWake && pendingScrollStep == 0 {
+                self.scheduleProgressiveWakeRetry(forWindowID: window.windowID)
             }
         }
     }
 
-    private func scheduleElectronWakeRetryIfNeeded() {
+    private func scheduleProgressiveWakeRetry(forWindowID windowID: CGWindowID) {
         guard uiElementWakeRetryTask == nil,
               phase == .selecting,
               !uiElementAutoSelectionSuppressed else {
@@ -3530,27 +4108,101 @@ final class ScreenshotCaptureController: ObservableObject {
         }
         let sessionID = captureSessionID
         uiElementWakeRetryTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: Self.uiElementWakeRetryNanoseconds)
-            } catch {
-                return
+            for stepDelay in Self.uiElementWakeRetryDelaysNanoseconds {
+                do {
+                    try await Task.sleep(nanoseconds: stepDelay)
+                } catch {
+                    return
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      self.phase == .selecting,
+                      self.dragSession == nil,
+                      self.captureSessionID == sessionID,
+                      !self.isScrollLevelLocked,
+                      !self.uiElementAutoSelectionSuppressed else {
+                    return
+                }
+                let location = NSEvent.mouseLocation
+                guard let window = self.spatialIndex.window(
+                    atX: Double(location.x),
+                    y: Double(location.y)
+                ), window.windowID == windowID else {
+                    self.uiElementWakeRetryTask = nil
+                    return
+                }
+                if self.hoverUIElement != nil {
+                    self.uiElementWakeRetryTask = nil
+                    return
+                }
+
+                let probeMovementGeneration = self.pointerMovementGeneration
+                let generation = ScreenshotUIElementDetector.currentWakeGeneration()
+                let cancellation = ScreenshotUIElementDetector.CancellationFlag()
+                let screenTop = Double(NSScreen.screens.first?.frame.maxY ?? self.screenFrame.maxY)
+                let bounds = self.screenBoundsRect
+                let detection = await ScreenshotUIElementDetector.detectCandidatesAsync(
+                    at: CGPoint(x: location.x, y: location.y),
+                    processID: window.processID,
+                    accessibilityScreenTop: screenTop,
+                    windowRect: window.rect,
+                    screenBounds: bounds,
+                    generation: generation,
+                    sessionContext: self.axSessionContext,
+                    cancellation: cancellation
+                )
+                guard !Task.isCancelled,
+                      self.phase == .selecting,
+                      self.dragSession == nil,
+                      self.captureSessionID == sessionID,
+                      !self.isScrollLevelLocked,
+                      !self.uiElementAutoSelectionSuppressed else {
+                    return
+                }
+                if !detection.timedOut && !detection.discoveredElements.isEmpty {
+                    self.spatialIndex.insert(
+                        elements: detection.discoveredElements,
+                        forWindowID: window.windowID,
+                        exploredPoint: nil
+                    )
+                }
+                if let preferred = detection.preferred {
+                    let currentMouse = NSEvent.mouseLocation
+                    let mouseX = Double(currentMouse.x)
+                    let mouseY = Double(currentMouse.y)
+                    let stillSameCursor = self.pointerMovementGeneration == probeMovementGeneration
+                        || preferred.contains(x: mouseX, y: mouseY)
+                    if stillSameCursor,
+                       self.hoverUIElement == nil,
+                       preferred.contains(x: mouseX, y: mouseY),
+                       let currentWindow = self.spatialIndex.window(atX: mouseX, y: mouseY),
+                       currentWindow.windowID == window.windowID {
+                        let merged = self.spatialIndex.query(atX: mouseX, y: mouseY)
+                        let candidates = (merged?.candidates.isEmpty == false)
+                            ? merged!.candidates
+                            : detection.candidates
+                        self.currentHoverWindowID = window.windowID
+                        self.hoverWindow = window.rect
+                        self.hoverUIElement = preferred
+                        self.hoverSnapHierarchy = ScreenshotSnapHierarchy.build(
+                            candidates: candidates,
+                            preferredRect: preferred,
+                            windowRect: window.rect,
+                            screenBounds: bounds
+                        )
+                        self.hasDetectedElementsForCurrentPoint = true
+                        self.uiElementCandidatePoint = currentMouse
+                        self.hoverSnapTarget = self.hoverSnapHierarchy.current ?? ScreenshotHoverPolicy.resolve(
+                            element: preferred,
+                            window: window.rect,
+                            screenBounds: bounds
+                        )
+                    }
+                    self.uiElementWakeRetryTask = nil
+                    return
+                }
             }
-            guard let self,
-                  !Task.isCancelled,
-                  self.phase == .selecting,
-                  self.dragSession == nil,
-                  self.captureSessionID == sessionID,
-                  self.hoverUIElement == nil,
-                  !self.uiElementAutoSelectionSuppressed else {
-                return
-            }
-            self.uiElementWakeRetryTask = nil
-            self.invalidateUIElementCandidate(suppress: false, preserveSuggestion: true)
-            self.pointerMovementGeneration += 1
-            self.scheduleUIElementDetection(
-                at: NSEvent.mouseLocation,
-                movementGeneration: self.pointerMovementGeneration
-            )
+            self?.uiElementWakeRetryTask = nil
         }
     }
 
@@ -3565,6 +4217,9 @@ final class ScreenshotCaptureController: ObservableObject {
 
     private func enterAnnotating() {
         ScreenshotUIElementDetector.restoreAwakenedProcesses()
+        resetUIElementRecognition()
+        spatialIndex.reset()
+        axSessionContext = .empty
         phase = .annotating
         restoreAnnotationTool()
         annotations = []
@@ -3578,7 +4233,9 @@ final class ScreenshotCaptureController: ObservableObject {
         hoverSnapHierarchy = .empty
         hasDetectedElementsForCurrentPoint = false
         clearScrollSnapState()
-        hoverTarget = .none
+        if hoverTarget != .none {
+            hoverTarget = .none
+        }
         isDraggingMove = false
         dragSession = nil
         isPickingColor = false
@@ -3846,6 +4503,8 @@ final class ScreenshotCaptureController: ObservableObject {
         mosaicPreviewImage = nil
         windowCandidates = []
         windows = []
+        spatialIndex.reset()
+        axSessionContext = .empty
         selection = clamped
         draftSelection = nil
         hoverWindow = nil
@@ -4036,39 +4695,60 @@ final class ScreenshotCaptureController: ObservableObject {
         return abs(x - selection.midX) <= handle && abs(y - selection.midY) <= handle
     }
 
+    private func setCursor(_ kind: CursorKind) {
+        guard activeCursorKind != kind else { return }
+        activeCursorKind = kind
+        switch kind {
+        case .arrow:
+            NSCursor.arrow.set()
+        case .crosshair:
+            NSCursor.crosshair.set()
+        case .eyedropper:
+            Self.eyedropperCursor.set()
+        case .openHand:
+            NSCursor.openHand.set()
+        case .closedHand:
+            NSCursor.closedHand.set()
+        case .resizeLeftRight:
+            NSCursor.resizeLeftRight.set()
+        case .resizeUpDown:
+            NSCursor.resizeUpDown.set()
+        case .resizeNWSE:
+            Self.northwestSoutheastResizeCursor.set()
+        case .resizeNESW:
+            Self.northeastSouthwestResizeCursor.set()
+        }
+    }
+
     private func applyCursor(for target: HoverTarget, dragging: Bool) {
         if isPickingColor {
-            Self.eyedropperCursor.set()
+            setCursor(.eyedropper)
             return
         }
         switch phase {
         case .selecting:
             // Plus/crosshair only while choosing a region.
-            NSCursor.crosshair.set()
+            setCursor(.crosshair)
         case .annotating:
             switch target {
             case .selection, .annotation:
-                if dragging {
-                    NSCursor.closedHand.set()
-                } else {
-                    NSCursor.openHand.set()
-                }
+                setCursor(dragging ? .closedHand : .openHand)
             case let .resize(handle):
                 switch handle {
                 case .left, .right:
-                    NSCursor.resizeLeftRight.set()
+                    setCursor(.resizeLeftRight)
                 case .top, .bottom:
-                    NSCursor.resizeUpDown.set()
+                    setCursor(.resizeUpDown)
                 case .topLeft, .bottomRight:
-                    Self.northwestSoutheastResizeCursor.set()
+                    setCursor(.resizeNWSE)
                 case .topRight, .bottomLeft:
-                    Self.northeastSouthwestResizeCursor.set()
+                    setCursor(.resizeNESW)
                 }
             case .none:
-                NSCursor.arrow.set()
+                setCursor(.arrow)
             }
         case .idle, .countdown, .recording, .exporting, .scrollingCapture:
-            NSCursor.arrow.set()
+            setCursor(.arrow)
         }
     }
 
@@ -4405,6 +5085,8 @@ final class ScreenshotCaptureController: ObservableObject {
         var result: [ScreenshotWindowCandidate] = []
         for window in info {
             guard (window[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+                  let windowNumber = window[kCGWindowNumber as String] as? Int,
+                  windowNumber > 0,
                   let ownerPID = window[kCGWindowOwnerPID as String] as? Int,
                   (allowSelfSnap || ownerPID != Int(ownPID)),
                   let layer = window[kCGWindowLayer as String] as? Int,
@@ -4429,6 +5111,7 @@ final class ScreenshotCaptureController: ObservableObject {
             // Skip nearly full-screen wallpaper-like layers that match the screen exactly when tiny title.
             result.append(
                 ScreenshotWindowCandidate(
+                    windowID: CGWindowID(windowNumber),
                     rect: clipped,
                     processID: pid_t(ownerPID)
                 )
@@ -4477,7 +5160,8 @@ final class ScreenshotCaptureController: ObservableObject {
         let location = event.locationInWindow
         // Convert to screen coordinates.
         let screenPoint = panel.convertToScreen(NSRect(origin: location, size: .zero)).origin
-        let isOverTextInput = PanelEventRouting.isOverTextInput(event)
+        // No text inputs exist during `.selecting`; skip full view-tree hitTest on 120 Hz mouse moves.
+        let isOverTextInput = phase == .selecting ? false : PanelEventRouting.isOverTextInput(event)
         // 空的文字标注框允许双击完成，其余文本操作仍交给原生控件。
         if event.type == .leftMouseDown, event.clickCount >= 2,
            !isOverTextInput || textDraft != nil,
@@ -4581,6 +5265,8 @@ final class ScreenshotCaptureController: ObservableObject {
         mosaicPreviewImage = nil
         windowCandidates = []
         windows = []
+        spatialIndex.reset()
+        axSessionContext = .empty
         selection = nil
         draftSelection = nil
         draftAnnotation = nil
@@ -4588,7 +5274,9 @@ final class ScreenshotCaptureController: ObservableObject {
         hoverWindow = nil
         ScreenshotUIElementDetector.restoreAwakenedProcesses()
         resetUIElementRecognition()
-        hoverTarget = .none
+        if hoverTarget != .none {
+            hoverTarget = .none
+        }
         isDraggingMove = false
         annotations = []
         undoStack = []
@@ -4600,6 +5288,7 @@ final class ScreenshotCaptureController: ObservableObject {
         activeRegionEntryID = nil
         phase = .idle
         dragSession = nil
+        activeCursorKind = nil
         NSCursor.arrow.set()
     }
 
@@ -5063,6 +5752,8 @@ extension ScreenshotCaptureController {
         screenPreviewImage = nsImage(from: cgImage, screenFrame: screen.frame)
         windowCandidates = []
         windows = []
+        spatialIndex.reset()
+        axSessionContext = .empty
         applySessionStyle(appState?.settings.screenshotStyle ?? .default)
 
         // Centered selection matching the demo document card drawn on the canvas.

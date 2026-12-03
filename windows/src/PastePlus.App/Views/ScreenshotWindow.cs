@@ -32,13 +32,27 @@ internal sealed partial class ScreenshotWindow
     private ScreenFrame _frame;
     private readonly Palette _palette;
     private readonly IReadOnlyList<CaptureWindowInfo> _windows;
+    /// <summary>本次截图会话的界面元素空间缓存（多块屏共享，会话结束由 App 清空）。</summary>
+    private readonly CaptureSpatialIndex _spatialIndex;
     /// <summary>悬停时识别到的界面元素（屏幕物理像素）及它所在的顶层窗口；单击时优先选它。</summary>
     private CaptureRegion? _element;
     private nint _elementWindow;
-    private Point _detectPoint;
-    private int _detectGeneration;
-    private bool _detectRetry;
+    /// <summary>最新的悬停位置（DIP）和它下面的顶层窗口 / 最深子窗口：窗口或子窗口一变就立即切换吸附框。</summary>
+    private Point? _hoverPoint;
+    private nint _hoverWindow;
+    private nint _hoverChild;
+    /// <summary>待派发的识别请求（只留最新一个）、派发节流与显式取消的代数。</summary>
+    private (CaptureWindowInfo Window, nint Child, int X, int Y)? _detectRequest;
+    private long _lastDispatchTicks = long.MinValue / 2;
+    private int _detectEpoch;
+    /// <summary>最近一次识别结果：同一像素点上缓存仍没覆盖时直接用它，不再重复派发。</summary>
+    private (nint Window, int X, int Y, CaptureElementDetection Detection)? _lastDetection;
+    private nint _lazyRetryWindow;
+    private int _lazyRetryStage;
     private UiTimer? _detectTimer;
+    private UiTimer? _retryTimer;
+    /// <summary>延迟大于 0 时的停留计时：指针停够这么久才出更细的元素。</summary>
+    private UiTimer? _settleTimer;
     private readonly bool _animationsEnabled = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
     private readonly CaptureSnapMorph _snapMorph = new();
     private bool _morphSubscribed;
@@ -142,13 +156,15 @@ internal sealed partial class ScreenshotWindow
     }
 
     public ScreenshotWindow(CaptureHost host, ScreenFrame frame, Palette palette, IReadOnlyList<CaptureWindowInfo> windows, SettingsService settings,
-        Func<byte[], Task> copy, Func<string, Task> copyText, Func<byte[], double, Task> pin, Action finish, Action<string> notice, bool imageMode = false)
+        Func<byte[], Task> copy, Func<string, Task> copyText, Func<byte[], double, Task> pin, Action finish, Action<string> notice, bool imageMode = false,
+        CaptureSpatialIndex? spatialIndex = null)
     {
         _host = host;
         _frame = frame;
         _imageMode = imageMode;
         _palette = palette;
         _windows = windows;
+        _spatialIndex = spatialIndex ?? new CaptureSpatialIndex();
         _settings = settings;
         _numbered = settings.Current.ScreenshotNumberedAnnotations;
         _color = settings.Current.ScreenshotAnnotationColor & 0xFFFFFF; // 记住上次的颜色
@@ -252,6 +268,12 @@ internal sealed partial class ScreenshotWindow
         _overlay.PointerMoved += MoveSelection;
         _overlay.PointerReleased += EndSelection;
         _overlay.PointerWheelChanged += OnOverlayPointerWheelChanged;
+        // 多屏：指针移到另一块屏时，这块屏上的悬停框收起，不留在旧位置。
+        _overlay.PointerExited += (_, _) =>
+        {
+            if (_imageMode || _closing || _locked || _start is not null || _picking) return;
+            ClearHover();
+        };
         _scrollHintTimer = Timer(TimeSpan.FromMilliseconds(1500), () =>
         {
             _scrollHintVisible = false;
@@ -333,16 +355,11 @@ internal sealed partial class ScreenshotWindow
         {
             var (cursorX, cursorY) = WindowHelper.CursorPosition();
             var localPoint = new Point((cursorX - _frame.X) / Scale, (cursorY - _frame.Y) / Scale);
-            var window = CaptureElementPolicy.WindowAt(_windows, cursorX, cursorY);
-            var childRegions = window is not null ? CaptureElementPolicy.ChildRegions(window, cursorX, cursorY) : Array.Empty<CaptureRegion>();
-            var deepestRegion = childRegions.Count > 0 ? childRegions[^1] : (CaptureRegion?)null;
-            _hoverHierarchy = CaptureSnapHierarchy.Build([], null, childRegions, window?.Bounds, ScreenBounds);
-            var initial = _hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(null, deepestRegion, window?.Bounds, ScreenBounds);
             _hasDetectedElementsForPoint = false;
             _scrollLevelLocked = false;
             _pendingScrollSteps = 0;
-            CommitHoverTarget(initial, localPoint, animate: false);
-            ScheduleElementDetection(localPoint, retry: false);
+            // 先用快照里的窗口 / 子窗口和预热好的元素缓存同步出框，缓存没覆盖到再立即（延迟为 0 时）派发识别。
+            UpdateHover(localPoint, animate: false, force: true);
         }
         if (!_imageMode) RevealWhenRendered(hwnd, focus);
     }
@@ -406,7 +423,8 @@ internal sealed partial class ScreenshotWindow
         FlushPendingSettings();
         foreach (var timer in _timers) timer.Dispose();
         _timers.Clear();
-        CancelElementDetection();
+        CancelElementDetection(global: true);
+        _lastDetection = null;
         StopSnapMorph();
         _snapMorph.Reset();
         ResetScrollSnapState();
@@ -496,7 +514,7 @@ internal sealed partial class ScreenshotWindow
         _document.Clear();
         _selectedId = null;
         _locked = false;
-        CancelElementDetection();
+        CancelElementDetection(global: true);
         StopSnapMorph();
         _snapMorph.Reset();
         _scene.Visibility = Visibility.Collapsed;
@@ -546,12 +564,13 @@ internal sealed partial class ScreenshotWindow
         }
         else if (!_locked)
         {
-            var threshold = _scrollLevelLocked ? 10.0 : 3.0;
-            if (IsHoverTargetStable(point, threshold)) return;
-            if (_scrollLevelLocked) ResetScrollSnapState();
-            _hasDetectedElementsForPoint = false;
-            _hoverCandidatePoint = null;
-            ScheduleElementDetection(point, retry: false);
+            // 滚轮锁定层级后，小幅手抖（10 DIP 内、仍在框里）不打断；其余每次移动都同步按缓存出框。
+            if (_scrollLevelLocked)
+            {
+                if (IsHoverTargetStable(point, 10.0)) return;
+                ResetScrollSnapState();
+            }
+            UpdateHover(point, animate: true);
         }
     }
 
@@ -588,9 +607,10 @@ internal sealed partial class ScreenshotWindow
         var point = args.GetCurrentPoint(_overlay).Position;
         if (Math.Abs(point.X - origin.X) < 3 && Math.Abs(point.Y - origin.Y) < 3)
         {
-            var threshold = _scrollLevelLocked ? 10.0 : 3.0;
-            _region = IsHoverTargetStable(point, threshold) && _hoverTarget is { } stable
-                ? LocalRegion(stable.Region)
+            // 所见即所得：悬停框还罩着指针就用它，否则按当前位置同步算一次。
+            var (screenX, screenY) = ScreenPoint(point);
+            _region = _hoverTarget is { } shown && CaptureElementPolicy.Contains(shown.Region, screenX, screenY)
+                ? LocalRegion(shown.Region)
                 : Snap(point);
         }
         else UpdateSelection(point);
@@ -603,7 +623,7 @@ internal sealed partial class ScreenshotWindow
     private void LockSelection()
     {
         _locked = true;
-        CancelElementDetection();
+        CancelElementDetection(global: true);
         StopSnapMorph();
         _snapMorph.Reset();
         ResetScrollSnapState();
@@ -629,12 +649,15 @@ internal sealed partial class ScreenshotWindow
     private CaptureRegion ScreenBounds => new(_frame.X, _frame.Y, _frame.Width, _frame.Height);
     private CaptureRegion LocalFullScreen => new(0, 0, _frame.Width, _frame.Height);
 
+    /// <summary>DIP → 屏幕物理像素；向下取整，左侧 / 上方副屏的负坐标也落在正确的像素上。</summary>
+    private (int X, int Y) ScreenPoint(Point point) =>
+        ((int)Math.Floor(point.X * Scale + _frame.X), (int)Math.Floor(point.Y * Scale + _frame.Y));
+
     private bool IsHoverTargetStable(Point point, double thresholdDip)
     {
         if (_hoverCandidatePoint is not { } candidate || _hoverTarget is not { } target) return false;
         if (Math.Abs(point.X - candidate.X) > thresholdDip || Math.Abs(point.Y - candidate.Y) > thresholdDip) return false;
-        var screenX = point.X * Scale + _frame.X;
-        var screenY = point.Y * Scale + _frame.Y;
+        var (screenX, screenY) = ScreenPoint(point);
         return CaptureElementPolicy.Contains(target.Region, screenX, screenY);
     }
 
@@ -676,6 +699,12 @@ internal sealed partial class ScreenshotWindow
 
     private void CommitHoverTarget(CaptureSnapTarget target, Point? candidatePoint, bool animate)
     {
+        // 目标没变（缓存命中同一个元素）就只记下位置，不重算弹簧、不重建遮罩。
+        if (_hoverTarget is { } existing && existing == target && _morphSample is not null)
+        {
+            _hoverCandidatePoint = candidatePoint;
+            return;
+        }
         _hoverTarget = target;
         _hoverCandidatePoint = candidatePoint;
         _region = LocalRegion(target.Region);
@@ -720,110 +749,289 @@ internal sealed partial class ScreenshotWindow
         if (steps == 0) return;
 
         CancelElementDetection();
+        _settleTimer?.Stop();
         var point = pointerPoint.Position;
-        var x = point.X * Scale + _frame.X;
-        var y = point.Y * Scale + _frame.Y;
+        _hoverPoint = point;
+        var (x, y) = ScreenPoint(point);
         var window = CaptureElementPolicy.WindowAt(_windows, x, y);
 
         if (_hoverHierarchy.Count == 0)
         {
-            var childRegions = window is not null ? CaptureElementPolicy.ChildRegions(window, x, y) : Array.Empty<CaptureRegion>();
-            _hoverHierarchy = CaptureSnapHierarchy.Build([], _element, childRegions, window?.Bounds, ScreenBounds);
+            var children = window is not null ? CaptureElementPolicy.HitChildren(window, x, y, Scale) : default;
+            var cached = window is not null ? _spatialIndex.LookupWindow(window.Handle, window.Bounds, x, y, Scale) : CaptureSpatialLookupResult.Miss;
+            _hoverHierarchy = CaptureSnapHierarchy.Build(cached.Candidates, cached.Preferred ?? _element, children.Regions ?? [], window?.Bounds, ScreenBounds, Scale);
         }
 
-        if (steps < 0 && !_hasDetectedElementsForPoint && window is not null)
+        var stepped = _hoverHierarchy.Step(steps);
+        // 与 mac 一致：往小缩（滚轮向下）已经到现有层级的最小一级、元素又还没识别时才立即识别，
+        // 识别回来后在新层级上补上这几步；能走就先走，不让识别结果把“全屏 → 窗口”这类切换覆盖掉。
+        if (steps < 0 && !stepped && !_hasDetectedElementsForPoint && window is not null)
         {
-            _pendingScrollSteps = steps;
-            _scrollLevelLocked = true;
-            _hoverCandidatePoint = point;
-            ScheduleElementDetection(point, retry: false, immediate: true);
+            _pendingScrollSteps += steps;
+            RequestDetection(window, CaptureElementPolicy.HitChildren(window, x, y, Scale).DeepestHandle, x, y, immediate: true);
         }
 
-        _hoverHierarchy.Step(steps);
         _scrollLevelLocked = true;
         _scrollHintVisible = true;
         _scrollHintTimer?.Restart();
         if (_hoverHierarchy.Current is { } current)
             CommitHoverTarget(current, point, animate: true);
+        _hoverCandidatePoint = point;
+        UpdateSelectionChrome();
     }
 
     /// <summary>
     /// 悬停 / 单击的吸附结果：已识别到且仍在指针下的界面元素，其次是最深的子窗口，再次是整个窗口，都没有就是整屏。
-    /// 子窗口和窗口来自截图前的快照，同步就能算出来；元素要跨进程查，停下后按设置的延迟在后台识别（见 <see cref="DetectElement"/>）。
+    /// 子窗口和窗口来自截图前的快照，元素来自会话缓存，都能同步算出来（见 <see cref="UpdateHover"/>）。
     /// </summary>
     private CaptureRegion Snap(Point point)
     {
-        var x = point.X * Scale + _frame.X;
-        var y = point.Y * Scale + _frame.Y;
+        var (x, y) = ScreenPoint(point);
         var window = CaptureElementPolicy.WindowAt(_windows, x, y);
-        if (_element is { } element && (window is null || window.Handle != _elementWindow || !CaptureElementPolicy.Contains(element, x, y))) _element = null;
-        var childRegion = window is not null ? CaptureElementPolicy.DeepestChild(window, x, y).Region : null;
-        var resolved = CaptureElementPolicy.ResolveTarget(_element, childRegion, window?.Bounds, ScreenBounds);
+        CaptureRegion? element = null;
+        CaptureRegion? childRegion = null;
+        if (window is not null)
+        {
+            element = _spatialIndex.LookupWindow(window.Handle, window.Bounds, x, y, Scale).Preferred;
+            if (element is null && _element is { } detected && window.Handle == _elementWindow && CaptureElementPolicy.Contains(detected, x, y)) element = detected;
+            childRegion = CaptureElementPolicy.HitChildren(window, x, y, Scale).DeepestRegion;
+        }
+        var resolved = CaptureElementPolicy.ResolveTarget(element, childRegion, window?.Bounds, ScreenBounds);
         return LocalRegion(resolved.Region);
     }
 
     private CaptureRegion LocalRegion(CaptureRegion region) =>
         CaptureRegion.FromDrag(region.X - _frame.X, region.Y - _frame.Y, region.X + region.Width - _frame.X, region.Y + region.Height - _frame.Y, _frame.Width, _frame.Height);
 
-    /// <summary>指针停下指定延迟后再识别（默认 140ms，与 mac 相同）；没识别到时同一位置 1.5 秒后再试一次，给 Chromium / Electron 建无障碍树的时间。</summary>
-    private void ScheduleElementDetection(Point point, bool retry, bool immediate = false)
+    private int SnapDelayMs => CaptureElementPolicy.ClampSnapDelayMs(_settings.Current.ScreenshotElementSnapDelayMs);
+
+    /// <summary>
+    /// 悬停的同步部分（每次指针移动都走，开销是几千个矩形的内存比较）：
+    /// 按 Z 序找最上层窗口 → 单遍扫子窗口链 → 查会话缓存 → 建层级栈并出框。
+    /// 延迟为 0：窗口 / 子窗口一变、或旧框已经罩不住指针就立即换框，缓存没覆盖时按 20ms 合并派发识别。
+    /// 延迟大于 0：窗口 / 子窗口边界照样立即切换，同一个框里保持不动，更细的元素要指针停留满延迟后
+    /// （<paramref name="settled"/>）才出，此时缓存命中不到 0.1ms，没命中再立即识别。
+    /// 识别结果写进缓存后回到这里重算，所以结果永远对应指针当前所在的位置，不会把旧结果套到新位置上。
+    /// </summary>
+    private void UpdateHover(Point point, bool animate, bool force = false, bool settled = false)
     {
-        _detectGeneration++;
-        _detectPoint = point;
-        _detectRetry = retry;
+        if (_imageMode || _closing || _locked || _start is not null) return;
+        _hoverPoint = point;
+        var scale = Scale;
+        var (x, y) = ScreenPoint(point);
+        var window = CaptureElementPolicy.WindowAt(_windows, x, y);
+        if (window is null)
+        {
+            _element = null;
+            _elementWindow = 0;
+            _hoverWindow = 0;
+            _hoverChild = 0;
+            _hasDetectedElementsForPoint = true;
+            _pendingScrollSteps = 0;
+            _detectRequest = null;
+            _detectTimer?.Stop();
+            _settleTimer?.Stop();
+            _hoverHierarchy = CaptureSnapHierarchy.Build([], null, [], null, ScreenBounds, scale);
+            CommitHoverTarget(_hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(null, null, null, ScreenBounds), point, animate);
+            return;
+        }
+
+        var children = CaptureElementPolicy.HitChildren(window, x, y, scale);
+        var boundaryChanged = window.Handle != _hoverWindow || children.DeepestHandle != _hoverChild;
+        _hoverWindow = window.Handle;
+        _hoverChild = children.DeepestHandle;
+        // 滚轮锁定了层级、又没有要补的步数：保持用户选的层级，只更新识别状态。
+        var keepScrollLevel = _scrollLevelLocked && _pendingScrollSteps == 0 && !force;
+
+        var delay = SnapDelayMs;
+        if (delay > 0 && !settled && !force)
+        {
+            var inside = _hoverTarget is { } shown && shown.Kind != CaptureSnapTargetKind.FullScreen && CaptureElementPolicy.Contains(shown.Region, x, y);
+            if (!keepScrollLevel && (boundaryChanged || !inside))
+            {
+                var coarse = CaptureSnapHierarchy.Build([], null, children.Regions, window.Bounds, ScreenBounds, scale);
+                _hoverHierarchy = coarse;
+                _element = null;
+                _elementWindow = window.Handle;
+                CommitHoverTarget(coarse.Current ?? CaptureElementPolicy.ResolveTarget(null, children.DeepestRegion, window.Bounds, ScreenBounds), point, animate);
+            }
+            _hasDetectedElementsForPoint = false;
+            _detectRequest = null;
+            _detectTimer?.Stop();
+            _settleTimer ??= Timer(TimeSpan.FromMilliseconds(delay), () =>
+            {
+                if (_hoverPoint is { } settledPoint) UpdateHover(settledPoint, animate: true, settled: true);
+            });
+            _settleTimer.Stop();
+            _settleTimer.Interval = TimeSpan.FromMilliseconds(delay);
+            _settleTimer.Start();
+            return;
+        }
+        _settleTimer?.Stop();
+
+        var cached = _spatialIndex.LookupWindow(window.Handle, window.Bounds, x, y, scale);
+        var candidates = cached.Candidates;
+        var preferred = cached.Preferred;
+        var covered = cached.IsCovered;
+        if (!covered && _lastDetection is { } last && last.Window == window.Handle && last.X == x && last.Y == y)
+        {
+            // 同一像素点已经识别过（例如 MSAA 兜底的结果不能判定覆盖），直接用，不再重复派发。
+            if (last.Detection.Candidates.Count > 0) { candidates = last.Detection.Candidates; preferred = last.Detection.Preferred; }
+            covered = true;
+        }
+        _element = preferred;
+        _elementWindow = window.Handle;
+
+        // 缓存还没覆盖、仍在同一个窗口 / 子窗口里、旧框还罩着指针：先不换框，等识别回来，避免框在元素和窗口之间来回闪。
+        var keepCurrent = !covered && !boundaryChanged && !force
+            && _hoverTarget is { } current && current.Kind != CaptureSnapTargetKind.FullScreen
+            && CaptureElementPolicy.Contains(current.Region, x, y);
+        if (!keepScrollLevel && !keepCurrent)
+        {
+            var hierarchy = CaptureSnapHierarchy.Build(candidates, preferred, children.Regions, window.Bounds, ScreenBounds, scale);
+            var showHint = false;
+            if (_pendingScrollSteps != 0 && covered)
+            {
+                // 与 mac 一致：新层级默认已经落在首选元素上，相当于先走了一步。
+                if (hierarchy.Current?.Kind == CaptureSnapTargetKind.Element)
+                {
+                    if (_pendingScrollSteps < -1) hierarchy.Step(_pendingScrollSteps + 1);
+                }
+                else hierarchy.Step(_pendingScrollSteps);
+                _pendingScrollSteps = 0;
+                _scrollLevelLocked = true;
+                showHint = true;
+            }
+            _hoverHierarchy = hierarchy;
+            var target = hierarchy.Current ?? CaptureElementPolicy.ResolveTarget(preferred, children.DeepestRegion, window.Bounds, ScreenBounds);
+            CommitHoverTarget(target, point, animate);
+            if (showHint)
+            {
+                _scrollHintVisible = true;
+                _scrollHintTimer?.Restart();
+                UpdateSelectionChrome();
+            }
+        }
+
+        _hasDetectedElementsForPoint = covered;
+        if (covered)
+        {
+            _detectRequest = null;
+            _detectTimer?.Stop();
+            return;
+        }
+        // 延迟大于 0 时走到这里说明已经停留满了，缓存没命中就立即识别。
+        RequestDetection(window, children.DeepestHandle, x, y, immediate: delay > 0);
+    }
+
+    /// <summary>
+    /// 安排一次跨进程识别（只留最新的位置）。延迟为 0：前沿触发，之后按 <see cref="CaptureElementPolicy.CoalesceIntervalMs"/>
+    /// 合并，移动中最多每 20ms 派发一次、停下不再额外等待；<paramref name="immediate"/>：马上派发。
+    /// </summary>
+    private void RequestDetection(CaptureWindowInfo window, nint child, int x, int y, bool immediate)
+    {
         if (_imageMode || _closing) return;
-        var delayMs = immediate ? 0 : retry ? 1500 : CaptureElementPolicy.ClampSnapDelayMs(_settings.Current.ScreenshotElementSnapDelayMs);
-        _detectTimer ??= Timer(TimeSpan.FromMilliseconds(delayMs), DetectElement);
-        _detectTimer.Stop();
-        _detectTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+        _detectRequest = (window, child, x, y);
+        var waitMs = immediate ? 0 : Math.Max(0, CaptureElementPolicy.CoalesceIntervalMs - (Environment.TickCount64 - _lastDispatchTicks));
+        if (waitMs == 0)
+        {
+            _detectTimer?.Stop();
+            DispatchDetection();
+            return;
+        }
+        // 计时器已经在跑就让它按原定时间触发（合并），不要一直往后推。
+        if (_detectTimer is { IsRunning: true }) return;
+        _detectTimer ??= Timer(TimeSpan.FromMilliseconds(waitMs), DispatchDetection);
+        _detectTimer.Interval = TimeSpan.FromMilliseconds(waitMs);
         _detectTimer.Start();
     }
 
-    private void CancelElementDetection()
+    /// <summary>
+    /// 停止这块屏上的识别：排队的请求丢掉，在路上的结果回来也不用（缓存照样写入）。
+    /// <paramref name="global"/> 为 true（锁定选区、开始拖动、关闭）时连后台线程上正在查的也一起取消。
+    /// </summary>
+    private void CancelElementDetection(bool global = false)
     {
-        _detectGeneration++;
+        _detectEpoch++;
+        _detectRequest = null;
         _detectTimer?.Stop();
+        _retryTimer?.Stop();
+        if (global)
+        {
+            _settleTimer?.Stop();
+            CaptureElementDetector.Shared.CancelAll();
+        }
     }
 
-    /// <summary>识别在后台线程做，这里只等结果；指针动过、开始拖动或窗口关了，结果就丢掉。识别失败只是退回子窗口 / 窗口 / 全屏吸附。</summary>
-    private async void DetectElement()
+    private void ClearHover()
+    {
+        CancelElementDetection();
+        _settleTimer?.Stop();
+        StopSnapMorph();
+        _snapMorph.Reset();
+        ResetScrollSnapState();
+        _hoverTarget = null;
+        _hoverCandidatePoint = null;
+        _hoverPoint = null;
+        _hoverWindow = 0;
+        _hoverChild = 0;
+        _element = null;
+        _elementWindow = 0;
+        _region = default;
+        ShowSelection();
+    }
+
+    /// <summary>识别在后台线程做，这里只等结果；结果先进缓存，再按指针当前位置重算一次。识别失败只是退回子窗口 / 窗口 / 全屏吸附。</summary>
+    private async void DispatchDetection()
     {
         try
         {
-            if (_closing || _locked || _start is not null) return;
-            var generation = _detectGeneration;
-            var point = _detectPoint;
-            var retry = _detectRetry;
-            var x = point.X * Scale + _frame.X;
-            var y = point.Y * Scale + _frame.Y;
-            if (CaptureElementPolicy.WindowAt(_windows, x, y) is not { } window)
+            if (_detectRequest is not { } request || _closing || _locked || _start is not null) return;
+            _detectRequest = null;
+            _lastDispatchTicks = Environment.TickCount64;
+            var epoch = _detectEpoch;
+            var window = request.Window;
+            var detection = await CaptureElementDetector.Shared.DetectCandidatesAsync(new CaptureElementRequest(
+                window.Handle, request.Child != 0 ? request.Child : window.Handle, window.ProcessId, window.Bounds, request.X, request.Y)
             {
-                _element = null;
-                _elementWindow = 0;
-                _hasDetectedElementsForPoint = true;
-                _pendingScrollSteps = 0;
-                _hoverHierarchy = CaptureSnapHierarchy.Build([], null, [], null, ScreenBounds);
-                CommitHoverTarget(_hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(null, null, null, ScreenBounds), point, animate: true);
-                return;
-            }
-            var deepest = CaptureElementPolicy.DeepestChild(window, x, y);
-            var childRegions = CaptureElementPolicy.ChildRegions(window, x, y);
-            var detection = await CaptureElementDetector.Shared.DetectCandidatesAsync(new CaptureElementRequest(window.Handle, deepest.Handle != 0 ? deepest.Handle : window.Handle, window.ProcessId, window.Bounds, (int)x, (int)y));
-            if (_closing || _locked || _start is not null || generation != _detectGeneration) return;
-            _element = detection.Preferred;
-            _elementWindow = window.Handle;
-            _hasDetectedElementsForPoint = true;
-            _hoverHierarchy = CaptureSnapHierarchy.Build(detection.Candidates, detection.Preferred, childRegions, window.Bounds, ScreenBounds);
-            if (_pendingScrollSteps != 0)
+                TopWindowClass = window.ClassName,
+                Index = _spatialIndex,
+                Scale = Scale,
+            });
+            if (_closing || _locked || _start is not null || epoch != _detectEpoch) return;
+            // 只记下仍对应指针当前位置的结果：指针已经移走时，这次请求可能是被新请求取消的空结果，不能当成“这里没有元素”。
+            if (_hoverPoint is { } current && ScreenPoint(current) == (request.X, request.Y))
             {
-                _hoverHierarchy.Step(_pendingScrollSteps);
-                _pendingScrollSteps = 0;
+                _lastDetection = (window.Handle, request.X, request.Y, detection);
+                ScheduleLazyRetry(window, detection);
             }
-            var resolved = _hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(detection.Preferred, deepest.Region, window.Bounds, ScreenBounds);
-            CommitHoverTarget(resolved, point, animate: true);
-            if (detection.Preferred is null && !retry && !_scrollLevelLocked) ScheduleElementDetection(point, retry: true);
+            // 延迟大于 0 且指针在这之后又动过（停留计时在跑）：交给停留计时，不提前出框，也不把计时往后推。
+            if (_settleTimer is { IsRunning: true }) return;
+            if (_hoverPoint is { } point) UpdateHover(point, animate: true, settled: true);
         }
         catch (Exception error) { Log.Error("截图元素吸附失败", error); }
+    }
+
+    /// <summary>
+    /// Chromium / Electron 第一次被查时才开始建无障碍树，头一次常常是空的：只对这类窗口、指针没动时，
+    /// 分别在 250ms、650ms 后各重试一次（不再盲等 1.5 秒）。
+    /// </summary>
+    private void ScheduleLazyRetry(CaptureWindowInfo window, CaptureElementDetection detection)
+    {
+        if (window.Handle != _lazyRetryWindow) { _lazyRetryWindow = window.Handle; _lazyRetryStage = 0; }
+        if (detection.Candidates.Count > 0 || _scrollLevelLocked || !CaptureElementPolicy.IsLazyAccessibilityWindowClass(window.ClassName)) return;
+        if (_lazyRetryStage >= 2) return;
+        var delay = _lazyRetryStage == 0 ? 250 : 650;
+        _lazyRetryStage++;
+        _retryTimer ??= Timer(TimeSpan.FromMilliseconds(delay), () =>
+        {
+            if (_closing || _locked || _start is not null || _hoverPoint is not { } point || _settleTimer is { IsRunning: true }) return;
+            if (_lastDetection is { } previous && ScreenPoint(point) == (previous.X, previous.Y)) _lastDetection = null;
+            UpdateHover(point, animate: true, settled: true);
+        });
+        _retryTimer.Stop();
+        _retryTimer.Interval = TimeSpan.FromMilliseconds(delay);
+        _retryTimer.Start();
     }
 
     private bool Contains(Point point) => point.X * Scale >= _region.X && point.X * Scale <= _region.X + _region.Width && point.Y * Scale >= _region.Y && point.Y * Scale <= _region.Y + _region.Height;

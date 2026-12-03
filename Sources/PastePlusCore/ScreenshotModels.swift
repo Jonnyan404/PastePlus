@@ -56,8 +56,8 @@ public struct ScreenshotStyle: Equatable, Sendable, Codable {
     /// 粗细的参考边长（屏幕点）。粗细按它换算成固定的屏幕点数，
     /// 不随选区大小变化：大屏上框选大区域时，最细的线也不会被放大。
     public static let strokeReferenceSide: Double = 400
-    public static let defaultElementSnapDelayMilliseconds: Int = 140
-    public static let elementSnapDelayRange: ClosedRange<Int> = 40...1000
+    public static let defaultElementSnapDelayMilliseconds: Int = 0
+    public static let elementSnapDelayRange: ClosedRange<Int> = 0...1000
     public static let elementSnapDelayStep: Int = 20
 
     public static func clampedElementSnapDelayMilliseconds(_ value: Int) -> Int {
@@ -1247,9 +1247,9 @@ public struct ScreenshotSnapMorph: Equatable, Sendable {
         var settled: Bool
     }
 
-    public static let response: Double = 0.24
+    public static let response: Double = 0.11
     public static let omega: Double = 2 * .pi / response
-    public static let maximumSettleDuration: Double = 0.55
+    public static let maximumSettleDuration: Double = 0.22
     public static let positionEpsilon: Double = 0.25
     public static let velocityEpsilon: Double = 1.0
     private static let targetEqualityEpsilon: Double = 0.01

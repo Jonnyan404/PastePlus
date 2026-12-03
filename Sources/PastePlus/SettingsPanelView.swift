@@ -841,7 +841,7 @@ struct SettingsPanelView: View {
             SettingsGroup(title: L("选区与吸附", "Selection & Snapping")) {
                 SettingsRow(
                     title: L("元素吸附延迟", "Element Snap Delay"),
-                    help: L("鼠标停留多久后吸附到界面元素；调小更快响应，调大需停留更久（默认 140 ms）。", "How long the pointer pauses before snapping to UI elements. Lower snaps faster; higher waits longer (default 140 ms).")
+                    help: L("鼠标停留多久后吸附到界面元素；0 ms 为即时吸附，调大需停留更久（默认 0 ms）。", "How long the pointer pauses before snapping to UI elements. 0 ms snaps immediately; higher waits longer (default 0 ms).")
                 ) {
                     HStack(spacing: 8) {
                         Slider(

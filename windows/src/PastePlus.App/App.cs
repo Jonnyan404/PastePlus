@@ -8,6 +8,7 @@ using PastePlus.App.Services;
 using PastePlus.App.Views;
 using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
+using PastePlus.Core.Presentation;
 using PastePlus.Core.Services;
 using PastePlus.Core.Settings;
 using PastePlus.Core.Records;
@@ -77,6 +78,8 @@ public sealed partial class App : Application, IXamlMetadataProvider
     private readonly Windows.UI.ViewManagement.UISettings _systemColors = new();
     private WindowsClipboard _clipboard = null!;
     private readonly List<ScreenshotWindow> _captureWindows = [];
+    /// <summary>当前截图会话的界面元素空间缓存；会话结束清空。</summary>
+    private CaptureSpatialIndex? _captureIndex;
     /// <summary>截完隐藏起来复用的遮罩宿主（每块屏幕一个）。</summary>
     private readonly List<CaptureHost> _captureHosts = [];
     private readonly List<PinWindow> _pinWindows = [];
@@ -658,10 +661,16 @@ public sealed partial class App : Application, IXamlMetadataProvider
         try
         {
             var displays = DisplayArea.FindAll();
-            var windows = CaptureWindows.Snapshot();
             var areas = new Windows.Graphics.RectInt32[displays.Count];
             for (var index = 0; index < areas.Length; index++) areas[index] = displays[index].OuterBounds;
-            var frames = await Task.Run(() => areas.Select(area => ScreenCapture.Freeze(area.X, area.Y, area.Width, area.Height)).ToArray());
+            // 窗口快照（只用不发消息的 user32 调用）和冻结画面并行做；快照一出来就在后台预热指针所在窗口的元素缓存，
+            // 与冻结、解码、露出遮罩这段时间重叠，第一次悬停直接命中缓存。
+            var windowsTask = Task.Run(CaptureWindows.Snapshot);
+            var framesTask = Task.Run(() => areas.Select(area => ScreenCapture.Freeze(area.X, area.Y, area.Width, area.Height)).ToArray());
+            var windows = await windowsTask;
+            var spatialIndex = _captureIndex = new CaptureSpatialIndex();
+            PrewarmCaptureElements(windows, spatialIndex);
+            var frames = await framesTask;
             if (_shuttingDown) return;
             foreach (var frame in frames)
             {
@@ -674,7 +683,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
                 try
                 {
                     var window = new ScreenshotWindow(host, frame, Palette.For(_settings.Current), windows, _settings, _history.CopyImageAsync, _history.CopyTextAsync, PinScreenshotAsync, EndScreenshot,
-                        message => _notifier.Show("PastePlus", message)) { OcrOnSelection = ocr };
+                        message => _notifier.Show("PastePlus", message), spatialIndex: spatialIndex) { OcrOnSelection = ocr };
                     window.MediaWindowOpened += (_, media) =>
                     {
                         _mediaWindows.Add(media);
@@ -723,7 +732,31 @@ public sealed partial class App : Application, IXamlMetadataProvider
             else window.Host.Destroy();
         }
         _captureWindows.Clear();
+        // 会话结束：停掉后台识别、清空元素缓存（只存几何，不持有任何 COM 对象）。
+        CaptureElementDetector.Shared.CancelAll();
+        CaptureElementDetector.Shared.ResetSession();
+        _captureIndex?.Clear();
+        _captureIndex = null;
         if (!_shuttingDown) MemoryTrim.Schedule();
+    }
+
+    /// <summary>指针所在顶层窗口：普通窗口在后台做有上限的整树快照，Chromium / Electron 在指针处做一次点导向下降。</summary>
+    private static void PrewarmCaptureElements(IReadOnlyList<CaptureWindowInfo> windows, CaptureSpatialIndex index)
+    {
+        try
+        {
+            var (cursorX, cursorY) = WindowHelper.CursorPosition();
+            if (CaptureElementPolicy.WindowAt(windows, cursorX, cursorY) is not { } window) return;
+            var scale = WindowHelper.DpiForRect(cursorX, cursorY, 1, 1) / 96.0;
+            var child = CaptureElementPolicy.HitChildren(window, cursorX, cursorY, scale).DeepestHandle;
+            CaptureElementDetector.Shared.Prewarm(new CaptureElementRequest(window.Handle, child != 0 ? child : window.Handle, window.ProcessId, window.Bounds, cursorX, cursorY)
+            {
+                TopWindowClass = window.ClassName,
+                Index = index,
+                Scale = scale,
+            });
+        }
+        catch (Exception error) { Log.Error("截图元素预热失败", error); }
     }
 
     private PinWindowServices CreatePinServices() =>

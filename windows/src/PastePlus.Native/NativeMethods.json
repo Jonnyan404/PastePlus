@@ -9,7 +9,28 @@
       "IDXGIFactory1.EnumAdapters1",
       "IMFSourceReader.ReadSample",
       "IAudioClient.Initialize",
-      "IMMDeviceEnumerator.GetDefaultAudioEndpoint"
+      "IMMDeviceEnumerator.GetDefaultAudioEndpoint",
+      "IUIAutomation.CreateCacheRequest",
+      "IUIAutomation.CreateTrueCondition",
+      "IUIAutomation.ElementFromHandle",
+      "IUIAutomation.ElementFromHandleBuildCache",
+      "IUIAutomation2.CreateCacheRequest",
+      "IUIAutomation2.CreateTrueCondition",
+      "IUIAutomation2.ElementFromHandle",
+      "IUIAutomation2.ElementFromHandleBuildCache",
+      "IUIAutomation2.put_TransactionTimeout",
+      "IUIAutomation2.put_ConnectionTimeout",
+      "IUIAutomationCacheRequest.AddProperty",
+      "IUIAutomationCacheRequest.put_TreeScope",
+      "IUIAutomationCacheRequest.put_AutomationElementMode",
+      "IUIAutomationElement.FindAllBuildCache",
+      "IUIAutomationElement.GetCachedPropertyValue",
+      "IUIAutomationElement.get_CachedBoundingRectangle",
+      "IUIAutomationElement.get_CachedControlType",
+      "IUIAutomationElement.get_CachedIsOffscreen",
+      "IUIAutomationElement.GetCachedChildren",
+      "IUIAutomationElementArray.get_Length",
+      "IUIAutomationElementArray.GetElement"
     ]
   }
 }
