@@ -1,0 +1,306 @@
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Shapes;
+using PastePlus.Core.Diagnostics;
+using PastePlus.Core.Presentation;
+using PastePlus.Core.Services;
+using PastePlus.Native.Capture;
+using Windows.Foundation;
+using static PastePlus.App.Views.PanelControls;
+using Path = System.IO.Path;
+
+namespace PastePlus.App.Views;
+
+internal sealed partial class ScreenshotWindow
+{
+    private bool _picking;
+    private int _colorFormat;
+    private int _memoryIndex = -1;
+    private readonly Canvas _loupe = new() { Width = 100, Height = 100, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    private Rectangle[]? _loupeCells;
+    private string DisplayKey => $"{_frame.X},{_frame.Y},{_frame.Width},{_frame.Height}";
+    public bool OcrOnSelection { get; init; }
+    public event EventHandler<Window>? MediaWindowOpened;
+
+    private async Task BeginScrollingCaptureAsync()
+    {
+        if (_closing || _imageMode || _saving || !CommitText() || !_locked) return;
+        if (_region.Width < 8 || _region.Height < 16)
+        {
+            _hint.Text = L("长截图选区过小，至少需要 8 × 16 像素", "Selection is too small for scrolling capture (minimum 8 × 16 px).");
+            return;
+        }
+        ScrollingCaptureWindow? window = null;
+        try
+        {
+            var palette = _palette;
+            var settings = _settings;
+            var copy = _copy;
+            var copyText = _copyText;
+            var pin = _pin;
+            var notice = _notice;
+            var mediaOpened = MediaWindowOpened;
+            window = new ScrollingCaptureWindow(
+                new(_frame.X + _region.X, _frame.Y + _region.Y, _region.Width, _region.Height),
+                palette,
+                copy,
+                frame => OpenLongImageAsync(frame, palette, settings, copy, copyText, pin, notice, mediaOpened));
+            mediaOpened?.Invoke(this, window);
+            _finish();
+            await window.StartAsync();
+        }
+        catch (Exception error)
+        {
+            Log.Error("启动长截图失败", error);
+            if (!_closing) _hint.Text = L("无法启动长截图，请重试", "Unable to start scrolling capture. Please try again.");
+            else _notice(L("无法启动长截图，请重试。", "Unable to start scrolling capture. Please try again."));
+            window?.Close();
+        }
+    }
+
+    private async Task<byte[]> ApplyOutputAsync(byte[] png, bool forPin = false)
+    {
+        var background = forPin ? 0u : _settings.Current.ScreenshotBackground;
+        var radius = _outputRadius;
+        var padding = forPin ? 0 : _outputPadding;
+        var shadow = !forPin && _outputShadow;
+        if (forPin && radius <= 0) return png;
+        var scale = _imageMode ? (_root.XamlRoot?.RasterizationScale ?? Scale) : Scale;
+        var decoded = await PixelImages.DecodeAsync(png);
+        if (_closing) return [];
+        var output = await Task.Run(() => new ScreenshotOutput(radius, padding, shadow, background).Apply(decoded.Pixels, decoded.Width, decoded.Height, scale));
+        if (_closing) return [];
+        return await PixelImages.EncodeAsync(output.Pixels, output.Width, output.Height);
+    }
+
+    private (byte Red, byte Green, byte Blue) Sample(Point point)
+    {
+        if (_closing || _frame.Pixels.Length == 0 || _frame.Width <= 0 || _frame.Height <= 0) return (0, 0, 0);
+        var column = Math.Clamp((int)(point.X * Scale), 0, _frame.Width - 1);
+        var row = Math.Clamp((int)(point.Y * Scale), 0, _frame.Height - 1);
+        var offset = (row * _frame.Width + column) * 4;
+        if (offset < 0 || offset + 2 >= _frame.Pixels.Length) return (0, 0, 0);
+        return (_frame.Pixels[offset + 2], _frame.Pixels[offset + 1], _frame.Pixels[offset]);
+    }
+
+    private void EnsureLoupeCells()
+    {
+        if (_loupeCells is not null && _loupe.Children.Count == 81) return;
+        _loupe.Children.Clear();
+        var cells = new Rectangle[81];
+        var accent = Palette.Brush(_palette.Accent);
+        for (var row = 0; row < 9; row++)
+        for (var column = 0; column < 9; column++)
+        {
+            var cell = new Rectangle
+            {
+                Width = 10,
+                Height = 10,
+                Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 0, 0)),
+            };
+            if (row == 4 && column == 4)
+            {
+                cell.Stroke = accent;
+                cell.StrokeThickness = 2;
+            }
+            Canvas.SetLeft(cell, column * 10);
+            Canvas.SetTop(cell, row * 10);
+            _loupe.Children.Add(cell);
+            cells[row * 9 + column] = cell;
+        }
+        _loupeCells = cells;
+    }
+
+    private void PreviewColor(Point point)
+    {
+        if (_closing || _frame.Pixels.Length == 0) return;
+        EnsureLoupeCells();
+        var color = Sample(point);
+        _hint.Text = PickedColor.Format(color.Red, color.Green, color.Blue, _colorFormat) + L(" · 单击复制 · Shift 切换格式 · Esc 退出", " · Click to copy · Shift to switch format · Esc to exit");
+        var cells = _loupeCells!;
+        for (var row = -4; row <= 4; row++)
+        for (var column = -4; column <= 4; column++)
+        {
+            var pixel = Sample(new Point(point.X + column / Scale, point.Y + row / Scale));
+            var brush = (SolidColorBrush)cells[(row + 4) * 9 + (column + 4)].Fill;
+            brush.Color = Windows.UI.Color.FromArgb(255, pixel.Red, pixel.Green, pixel.Blue);
+        }
+        Canvas.SetLeft(_loupe, Math.Clamp(point.X + 18, 0, Math.Max(0, _overlay.ActualWidth - 100)));
+        Canvas.SetTop(_loupe, Math.Clamp(point.Y + 18, 0, Math.Max(0, _overlay.ActualHeight - 100)));
+        _loupe.Visibility = Visibility.Visible;
+    }
+
+    private async Task PickAsync(Point point)
+    {
+        if (_closing || _frame.Pixels.Length == 0) return;
+        var color = Sample(point);
+        // 与 mac 一样，取色值写入剪贴板并记入历史（来源 PastePlus）。
+        try
+        {
+            await _copyText(PickedColor.Format(color.Red, color.Green, color.Blue, _colorFormat));
+            if (_closing) return;
+            _picking = false;
+            _loupe.Visibility = Visibility.Collapsed;
+            RefreshToolButtons();
+            _hint.Text = L("颜色值已复制", "Color copied");
+        }
+        catch (Exception error)
+        {
+            Log.Error("复制颜色失败", error);
+            if (!_closing) _hint.Text = L("无法复制颜色，请重试", "Unable to copy color. Please try again.");
+        }
+    }
+
+    private async Task RestoreMemoryAsync(int direction)
+    {
+        if (_closing || _imageMode || _saving || !_settings.Current.ScreenshotMemory || !CommitText()) return;
+        var loaded = await Task.Run(Services.CaptureMemory.Load);
+        if (_closing || _frame.Pixels.Length == 0) return;
+        var entries = loaded.Where(entry => entry.Display == DisplayKey).ToArray();
+        if (entries.Length == 0) { _hint.Text = L("本屏还没有截图记忆", "No recent capture regions on this display"); return; }
+        _memoryIndex = _memoryIndex < 0 ? 0 : (_memoryIndex + direction + entries.Length) % entries.Length;
+        var entry = entries[_memoryIndex];
+        if (!entry.Region.IsValid || entry.Region.X < 0 || entry.Region.Y < 0 || entry.Region.X + entry.Region.Width > _frame.Width || entry.Region.Y + entry.Region.Height > _frame.Height)
+        { _hint.Text = L("保存的选区不适用于当前屏幕", "Saved region does not fit this display"); return; }
+        try
+        {
+            var imagePath = Path.Combine(AppPaths.Default.Root, "ScreenshotSnapshots", Path.GetFileName(entry.Image));
+            var bytes = await Task.Run(() => File.Exists(imagePath) ? File.ReadAllBytes(imagePath) : null);
+            if (_closing) return;
+            if (bytes is not null)
+            {
+                var decoded = await PixelImages.DecodeAsync(bytes);
+                if (_closing) return;
+                if (decoded.Width == _frame.Width && decoded.Height == _frame.Height)
+                {
+                    var nextBackground = await ImageRendering.FromPixelsAsync(decoded.Pixels, decoded.Width, decoded.Height);
+                    if (_closing)
+                    {
+                        (nextBackground as IDisposable)?.Dispose();
+                        return;
+                    }
+                    _frame = _frame with { Pixels = decoded.Pixels };
+                    var previous = _background;
+                    _background = nextBackground;
+                    if (_root.Children.Count > 0 && _root.Children[0] is Image background) background.Source = _background;
+                    (previous as IDisposable)?.Dispose();
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Error("恢复截图快照失败", error);
+            if (!_closing) _hint.Text = L("快照不可用，已恢复选区与标注", "Snapshot unavailable; restored selection and annotations");
+        }
+        if (_closing) return;
+        _region = entry.Region;
+        _document.Clear();
+        foreach (var annotation in entry.Annotations) _document.Add(annotation);
+        _locked = true;
+        BuildScene(); ShowSelection();
+        _toolbar.Visibility = Visibility.Visible; PlaceToolbar(); SetTool(CaptureTool.Arrow);
+    }
+
+    private async Task RecognizeAsync()
+    {
+        if (_closing || _saving || !_locked || _frame.Pixels.Length == 0 || !CommitText()) return;
+        _saving = true;
+        try
+        {
+            var png = await _frame.PngAsync(_region);
+            if (_closing) return;
+            var text = await PixelImages.RecognizeAsync(png);
+            if (_closing || _root.XamlRoot is not { } xamlRoot) return;
+            await TextResultDialog.ShowAsync(xamlRoot, Win32Interop.GetWindowFromWindowId(Host.AppWindow.Id), text, _settings, _copyText);
+        }
+        catch (Exception error)
+        {
+            Log.Error("识别文字失败", error);
+            if (!_closing) _hint.Text = error.Message;
+        }
+        finally { _saving = false; }
+    }
+
+    private void DrawMosaic(CaptureAnnotation annotation, Canvas layer)
+    {
+        if (_closing || _frame.Pixels.Length == 0 || _frame.Width <= 0 || _frame.Height <= 0 || _region.Width <= 0 || _region.Height <= 0) return;
+        var block = Math.Max(6, annotation.Size * 4);
+        var left = Math.Min(annotation.Start.X, annotation.End.X) * _region.Width;
+        var top = Math.Min(annotation.Start.Y, annotation.End.Y) * _region.Height;
+        var right = Math.Max(annotation.Start.X, annotation.End.X) * _region.Width;
+        var bottom = Math.Max(annotation.Start.Y, annotation.End.Y) * _region.Height;
+        var x0 = Math.Clamp((int)Math.Floor(left), 0, _region.Width);
+        var y0 = Math.Clamp((int)Math.Floor(top), 0, _region.Height);
+        var x1 = Math.Clamp((int)Math.Ceiling(right), x0, _region.Width);
+        var y1 = Math.Clamp((int)Math.Ceiling(bottom), y0, _region.Height);
+        var pixelWidth = x1 - x0;
+        var pixelHeight = y1 - y0;
+        if (pixelWidth <= 0 || pixelHeight <= 0) return;
+
+        var buffer = new byte[checked(pixelWidth * pixelHeight * 4)];
+        var bgraPixels = MemoryMarshal.Cast<byte, uint>(buffer.AsSpan());
+        var source = _frame.Pixels;
+        for (var row = top; row < bottom; row += block)
+        for (var column = left; column < right; column += block)
+        {
+            var sampleRow = Math.Clamp(_region.Y + (int)(row + block / 2), 0, _frame.Height - 1);
+            var sampleColumn = Math.Clamp(_region.X + (int)(column + block / 2), 0, _frame.Width - 1);
+            var offset = (sampleRow * _frame.Width + sampleColumn) * 4;
+            if (offset < 0 || offset + 2 >= source.Length) continue;
+            var bgra = (uint)(source[offset] | (source[offset + 1] << 8) | (source[offset + 2] << 16) | (255u << 24));
+            var by0 = Math.Clamp((int)Math.Floor(row) - y0, 0, pixelHeight);
+            var by1 = Math.Clamp((int)Math.Ceiling(Math.Min(bottom, row + block)) - y0, by0, pixelHeight);
+            var bx0 = Math.Clamp((int)Math.Floor(column) - x0, 0, pixelWidth);
+            var bx1 = Math.Clamp((int)Math.Ceiling(Math.Min(right, column + block)) - x0, bx0, pixelWidth);
+            var spanWidth = bx1 - bx0;
+            if (spanWidth <= 0) continue;
+            for (var py = by0; py < by1; py++)
+                bgraPixels.Slice(py * pixelWidth + bx0, spanWidth).Fill(bgra);
+        }
+
+        var bitmap = new WriteableBitmap(pixelWidth, pixelHeight);
+        using (var stream = bitmap.PixelBuffer.AsStream())
+        {
+            stream.Write(buffer, 0, buffer.Length);
+        }
+        bitmap.Invalidate();
+        var image = new Image
+        {
+            Source = bitmap,
+            Width = pixelWidth / Scale,
+            Height = pixelHeight / Scale,
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false,
+        };
+        Canvas.SetLeft(image, x0 / Scale);
+        Canvas.SetTop(image, y0 / Scale);
+        layer.Children.Add(image);
+    }
+
+    /// <summary>拼接结果原像素进入现有标注器，长画面用滚动区域显示，不缩小导出内容。</summary>
+    private static async Task OpenLongImageAsync(
+        ScreenFrame frame,
+        Palette palette,
+        SettingsService settings,
+        Func<byte[], Task> copy,
+        Func<string, Task> copyText,
+        Func<byte[], double, Task> pin,
+        Action<string> notice,
+        EventHandler<Window>? mediaOpened)
+    {
+        ScreenshotWindow? editor = null;
+        try
+        {
+            editor = new ScreenshotWindow(new CaptureHost(reusable: false), frame, palette, [], settings, copy, copyText, pin, () => editor?.Dismiss(), notice, imageMode: true);
+            mediaOpened?.Invoke(null, editor.Host);
+            await editor.PrepareAsync();
+            editor.Present(focus: true);
+        }
+        catch { editor?.Dismiss(); throw; }
+    }
+}

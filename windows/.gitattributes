@@ -1,0 +1,2 @@
+# 脚本以 UTF-8 带 BOM 保存：PowerShell 5.1 只有这样才能正确读取其中的中文。
+*.ps1 text eol=crlf

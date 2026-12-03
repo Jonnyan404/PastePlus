@@ -1,0 +1,226 @@
+using Microsoft.Data.Sqlite;
+using PastePlus.Core.Models;
+using PastePlus.Core.Records;
+using PastePlus.Core.Settings;
+using PastePlus.Core.Storage;
+
+namespace PastePlus.Tests;
+
+public sealed class HistoryStoreTests : IDisposable
+{
+    private readonly TestData.TempDirectory _dir = new();
+    private readonly ManualClock _clock = new(new DateTimeOffset(2026, 11, 2, 8, 0, 0, TimeSpan.Zero));
+    private readonly ImageFileStore _images;
+    private readonly HistoryStore _store;
+
+    public HistoryStoreTests()
+    {
+        _images = new ImageFileStore(_dir.File("Images"));
+        _store = HistoryStore.Open(_dir.File("database.sqlite3"), _images, _clock);
+    }
+
+    public void Dispose()
+    {
+        _store.Dispose();
+        _dir.Dispose();
+    }
+
+    private ClipboardRecord Text(string text) =>
+        ClipboardRecordFactory.Create(new ClipboardPayload.Text(text), ClipboardHistoryLimits.Default, _clock.GetUtcNow());
+
+    private ClipboardRecord Image(byte seed)
+    {
+        var png = TestData.Png(10, 10, seed);
+        var record = ClipboardRecordFactory.Create(new ClipboardPayload.Image(png), ClipboardHistoryLimits.Default, _clock.GetUtcNow());
+        _images.Write(record.ImagePath!, png);
+        return record;
+    }
+
+    [Fact]
+    public void SchemaMatchesMacVersion2()
+    {
+        using var connection = new SqliteConnection($"Data Source={_store.DatabasePath};Pooling=False");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name";
+        using var reader = command.ExecuteReader();
+        var tables = new List<string>();
+        while (reader.Read()) tables.Add(reader.GetString(0));
+
+        Assert.Equal(["clipboard_group_members", "clipboard_groups", "clipboard_records", "metadata", "qr_codes", "settings", "todos"], tables);
+
+        using var version = connection.CreateCommand();
+        version.CommandText = "PRAGMA user_version";
+        Assert.Equal(2L, version.ExecuteScalar());
+    }
+
+    [Fact]
+    public void DuplicateContentMovesToTopAndKeepsIdentity()
+    {
+        var first = Text("hello");
+        _store.Upsert(first, ClipboardHistoryLimits.Default);
+        _store.SetFavorite(first.Id, _clock.GetUtcNow());
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        _store.Upsert(Text("other"), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromMinutes(1));
+
+        _store.Upsert(Text("hello"), ClipboardHistoryLimits.Default);
+
+        var page = _store.Query(new HistoryQuery());
+        Assert.Equal(2, page.TotalCount);
+        Assert.Equal(first.Id, page.Records[0].Id);
+        Assert.True(page.Records[0].IsFavorite);
+    }
+
+    [Fact]
+    public void FiltersByKind()
+    {
+        _store.Upsert(Text("plain"), ClipboardHistoryLimits.Default);
+        _store.Upsert(Text("https://example.com"), ClipboardHistoryLimits.Default);
+        _store.Upsert(Image(1), ClipboardHistoryLimits.Default);
+
+        Assert.Equal(3, _store.Query(new HistoryQuery()).TotalCount);
+        Assert.Equal(2, _store.Query(new HistoryQuery(Filter: HistoryFilter.TextAndLink)).TotalCount);
+        Assert.Equal(1, _store.Query(new HistoryQuery(Filter: HistoryFilter.Image)).TotalCount);
+    }
+
+    [Fact]
+    public void FuzzySearchRanksExactMatchFirst()
+    {
+        _store.Upsert(Text("a big cat"), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        _store.Upsert(Text("bigcat"), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        _store.Upsert(Text("b-i-g-c-a-t"), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        _store.Upsert(Text("dog"), ClipboardHistoryLimits.Default);
+
+        var page = _store.Query(new HistoryQuery(Text: "Big Cat"));
+
+        // 归一化后 "bigcat"：完整命中 → 连续命中（a big cat 去空格后包含）→ 子序列命中。
+        Assert.Equal(["bigcat", "a big cat", "b-i-g-c-a-t"], page.Records.Select(r => r.Text));
+    }
+
+    [Fact]
+    public void FuzzySearchListsSourceAppMatchesAfterContentMatches()
+    {
+        _store.Upsert(ClipboardRecordFactory.Create(new ClipboardPayload.Text("xyz"), ClipboardHistoryLimits.Default, _clock.GetUtcNow(),
+            new SourceApp("Google Chrome", @"C:\Chrome\chrome.exe")), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        _store.Upsert(Text("unrelated"), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        _store.Upsert(Text("old chrome notes"), ClipboardHistoryLimits.Default);
+
+        var page = _store.Query(new HistoryQuery(Text: "Chrome"));
+
+        // 与 mac 一致：先是正文命中，再是来源应用名包含关键词的记录。
+        Assert.Equal(["old chrome notes", "xyz"], page.Records.Select(r => r.Text));
+        Assert.Equal(2, page.TotalCount);
+    }
+
+    [Fact]
+    public void FuzzySearchPagesAcrossRankGroups()
+    {
+        // 新的在前：子序列命中 3 条、连续命中 2 条、完整命中 1 条，按组排序后分页。
+        foreach (var text in new[] { "c-a-t 1", "c-a-t 2", "c-a-t 3", "my cat 1", "my cat 2", "cat" })
+        {
+            _store.Upsert(Text(text), ClipboardHistoryLimits.Default);
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        var first = _store.Query(new HistoryQuery(Text: "cat", Limit: 4));
+        var second = _store.Query(new HistoryQuery(Text: "cat", Offset: 4, Limit: 4));
+
+        Assert.Equal(["cat", "my cat 2", "my cat 1", "c-a-t 3"], first.Records.Select(r => r.Text));
+        Assert.True(first.HasMore);
+        Assert.Equal(6, first.TotalCount);
+        Assert.Equal(["c-a-t 2", "c-a-t 1"], second.Records.Select(r => r.Text));
+        Assert.False(second.HasMore);
+    }
+
+    [Fact]
+    public void PagingReportsMore()
+    {
+        for (var i = 0; i < 5; i++)
+        {
+            _store.Upsert(Text($"item {i}"), ClipboardHistoryLimits.Default);
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        var first = _store.Query(new HistoryQuery(Limit: 2));
+        var last = _store.Query(new HistoryQuery(Offset: 4, Limit: 2));
+
+        Assert.True(first.HasMore);
+        Assert.Equal("item 4", first.Records[0].Text);
+        Assert.False(last.HasMore);
+        Assert.Single(last.Records);
+    }
+
+    [Fact]
+    public void DeletingLastReferenceRemovesImageFile()
+    {
+        var image = Image(7);
+        _store.Upsert(image, ClipboardHistoryLimits.Default);
+        Assert.True(File.Exists(_images.Resolve(image.ImagePath!)));
+
+        _store.Delete(image.Id);
+
+        Assert.False(File.Exists(_images.Resolve(image.ImagePath!)));
+        Assert.Equal(0, _store.Usage().RecordCount);
+    }
+
+    [Fact]
+    public void ExpiredRecordsAreCleanedOnMaintenance()
+    {
+        _store.Upsert(Text("old"), ClipboardHistoryLimits.Default);
+        _clock.Advance(TimeSpan.FromDays(31));
+        _store.Upsert(Text("new"), ClipboardHistoryLimits.Default with { RetentionDays = 0 });
+
+        var result = _store.EnforceBudgets(ClipboardHistoryLimits.Default);
+
+        Assert.Equal(1, result.RecordCount);
+        Assert.Equal(["new"], _store.Query(new HistoryQuery()).Records.Select(r => r.Text));
+    }
+
+    [Fact]
+    public void SettingsPersistAndKeepUnknownKeys()
+    {
+        // 模拟未来版本写入的设置字段
+        using (var connection = new SqliteConnection($"Data Source={_store.DatabasePath};Pooling=False"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO settings(id, payload, updated_at) VALUES(1, $p, 0)";
+            command.Parameters.AddWithValue("$p", """{"futureFeature": 42}"""u8.ToArray());
+            command.ExecuteNonQuery();
+        }
+
+        var settings = _store.LoadSettings();
+        _store.SaveSettings(settings with { IsMonitoringPaused = true });
+        _store.Dispose();
+
+        using var reopened = HistoryStore.Open(_store.DatabasePath, _images, _clock);
+        Assert.True(reopened.LoadSettings().IsMonitoringPaused);
+        using var check = new SqliteConnection($"Data Source={_store.DatabasePath};Pooling=False");
+        check.Open();
+        using var read = check.CreateCommand();
+        read.CommandText = "SELECT payload FROM settings WHERE id = 1";
+        var json = System.Text.Encoding.UTF8.GetString((byte[])read.ExecuteScalar()!);
+        Assert.Contains("\"futureFeature\":42", json);
+    }
+
+    [Fact]
+    public void CorruptDatabaseIsRestoredFromBackup()
+    {
+        _store.Upsert(Text("keep me"), ClipboardHistoryLimits.Default);
+        _store.Backup();
+        _store.Dispose();
+        File.WriteAllText(_store.DatabasePath, "this is not a database");
+        File.Delete(_store.DatabasePath + "-wal");
+
+        using var restored = HistoryStore.Open(_store.DatabasePath, _images, _clock);
+
+        Assert.NotNull(restored.RestoredFromBackup);
+        Assert.Equal(["keep me"], restored.Query(new HistoryQuery()).Records.Select(r => r.Text));
+    }
+}

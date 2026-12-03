@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <path id="c-squircle" d="M 512.00 100.00 C 739.42 100.00 815.68 100.37 869.65 154.35 C 923.63 208.32 924.00 284.58 924.00 512.00 C 924.00 739.42 923.63 815.68 869.65 869.65 C 815.68 923.63 739.42 924.00 512.00 924.00 C 284.58 924.00 208.32 923.63 154.35 869.65 C 100.37 815.68 100.00 739.42 100.00 512.00 C 100.00 284.58 100.37 208.32 154.35 154.35 C 208.32 100.37 284.58 100.00 512.00 100.00 Z" />
+
+    <clipPath id="c-clip-squircle">
+      <use href="#c-squircle" />
+    </clipPath>
+
+    <clipPath id="c-clip-card2">
+      <rect x="336" y="284" width="346" height="448" rx="60" />
+    </clipPath>
+
+    <clipPath id="c-clip-card3">
+      <rect x="384" y="314" width="358" height="462" rx="64" />
+    </clipPath>
+
+    <filter id="c-outer-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="20" stdDeviation="22" flood-color="#000000" flood-opacity="0.32" />
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.20" />
+    </filter>
+
+    <filter id="c-card1-shadow" x="-25%" y="-25%" width="150%" height="155%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#03050A" flood-opacity="0.42" />
+    </filter>
+
+    <filter id="c-card2-shadow" x="-25%" y="-25%" width="150%" height="155%">
+      <feDropShadow dx="-8" dy="16" stdDeviation="18" flood-color="#05070D" flood-opacity="0.48" />
+    </filter>
+
+    <filter id="c-card3-shadow" x="-25%" y="-25%" width="150%" height="155%">
+      <feDropShadow dx="-10" dy="22" stdDeviation="22" flood-color="#040710" flood-opacity="0.48" />
+      <feDropShadow dx="-3" dy="6" stdDeviation="7" flood-color="#040710" flood-opacity="0.24" />
+    </filter>
+
+    <linearGradient id="c-base-bg" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#252831" />
+      <stop offset="54%" stop-color="#151820" />
+      <stop offset="100%" stop-color="#0B0D12" />
+    </linearGradient>
+
+    <radialGradient id="c-top-sheen" cx="512" cy="130" rx="420" ry="240" r="380" gradientUnits="userSpaceOnUse" gradientTransform="translate(512 130) scale(1.15 0.62) translate(-512 -130)">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="c-bounce-light" cx="310" cy="740" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AA2F7" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#7AA2F7" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="c-rim-stroke" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.26" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03" />
+    </linearGradient>
+
+    <linearGradient id="c-card1-fill" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#3D4557" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#232937" stop-opacity="0.98" />
+    </linearGradient>
+    <linearGradient id="c-card1-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.38" />
+      <stop offset="48%" stop-color="#A6B8DC" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
+    </linearGradient>
+
+    <linearGradient id="c-card2-fill" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#9AA5B9" />
+      <stop offset="100%" stop-color="#687489" />
+    </linearGradient>
+    <linearGradient id="c-card2-sheen" x1="0" y1="0" x2="1" y2="0.8">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.04" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="c-card2-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
+    </linearGradient>
+
+    <linearGradient id="c-card3-fill" x1="0.35" y1="0" x2="0.65" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="68%" stop-color="#F5F7FB" />
+      <stop offset="100%" stop-color="#E5EAF2" />
+    </linearGradient>
+    <linearGradient id="c-card3-rim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="60%" stop-color="#FFFFFF" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#C8D1E0" stop-opacity="0.65" />
+    </linearGradient>
+
+    <!-- Concave/debossed dark obsidian gradient (darker top, subtly lighter bottom under overhead light) -->
+    <linearGradient id="c-plus-deboss" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#0A0C12" />
+      <stop offset="45%" stop-color="#141822" />
+      <stop offset="100%" stop-color="#222836" />
+    </linearGradient>
+
+    <path id="c-plus-shape" d="M 545 482 A 18 18 0 0 1 581 482 L 581 522 L 621 522 A 18 18 0 0 1 621 558 L 581 558 L 581 598 A 18 18 0 0 1 545 598 L 545 558 L 505 558 A 18 18 0 0 1 505 522 L 545 522 Z" />
+  </defs>
+
+  <!-- Base plate with macOS HIG ambient shadow -->
+  <g filter="url(#c-outer-shadow)">
+    <use href="#c-squircle" fill="url(#c-base-bg)" />
+  </g>
+
+  <!-- Clipped interior content -->
+  <g clip-path="url(#c-clip-squircle)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#c-top-sheen)" />
+    <circle cx="310" cy="740" r="340" fill="url(#c-bounce-light)" />
+
+    <!-- Card 1 (Back-most smoked glass, fanned -10deg) -->
+    <g filter="url(#c-card1-shadow)">
+      <g transform="rotate(-10 470 660)">
+        <rect x="284" y="256" width="334" height="432" rx="58" fill="url(#c-card1-fill)" stroke="url(#c-card1-stroke)" stroke-width="2" />
+      </g>
+    </g>
+
+    <!-- Card 2 (Middle frosted silver, fanned -4.5deg) -->
+    <g filter="url(#c-card2-shadow)">
+      <g transform="rotate(-4.5 515 675)">
+        <rect x="336" y="284" width="346" height="448" rx="60" fill="url(#c-card2-fill)" />
+        <g clip-path="url(#c-clip-card2)">
+          <rect x="336" y="284" width="346" height="448" fill="url(#c-card2-sheen)" />
+        </g>
+        <rect x="336" y="284" width="346" height="448" rx="60" fill="none" stroke="url(#c-card2-stroke)" stroke-width="2" />
+      </g>
+    </g>
+
+    <!-- Card 3 (Front-most upright satin-ceramic white) -->
+    <g filter="url(#c-card3-shadow)">
+      <rect x="384" y="314" width="358" height="462" rx="64" fill="url(#c-card3-fill)" />
+      <g clip-path="url(#c-clip-card3)">
+        <rect x="384" y="314" width="358" height="462" rx="64" fill="none" stroke="url(#c-card3-rim)" stroke-width="3" />
+      </g>
+    </g>
+
+    <!-- Tactile debossed dark-ink Plus mark -->
+    <use href="#c-plus-shape" transform="translate(0 3)" fill="#FFFFFF" fill-opacity="0.90" />
+    <use href="#c-plus-shape" fill="url(#c-plus-deboss)" />
+
+    <!-- Outer squircle inner specular rim -->
+    <use href="#c-squircle" fill="none" stroke="url(#c-rim-stroke)" stroke-width="3" />
+  </g>
+</svg>

@@ -1,0 +1,464 @@
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using PastePlus.Core.Settings;
+using Windows.Foundation;
+using Windows.UI;
+using static PastePlus.App.Views.PanelControls;
+
+namespace PastePlus.App.Views;
+
+/// <summary>
+/// 截图工具条、录屏设置和录屏浮条共用的外观，对应 mac 版 ScreenshotToolbarChrome 及同文件里的按钮样式：
+/// 按 6 套主题分别映射底板、描边、芯片、按钮与阴影。
+/// </summary>
+internal sealed class CaptureChrome
+{
+    public CaptureChrome(Palette palette) => Palette = palette;
+
+    public Palette Palette { get; }
+
+    private bool Light => !Palette.IsDark;
+
+    /// <summary>mac ScreenshotToolbarChrome.panelFill。</summary>
+    public Color PanelFill => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism => Palette.BgBase,
+        AppTheme.Pixel => Palette.BgSidebar,
+        AppTheme.Blueprint => Palette.Alpha(Palette.BgSidebar, 0.98),
+        AppTheme.Glass => Palette.Alpha(Color.FromArgb(255, 255, 255, 255), ThemeSurfaceOpacity.Alpha(0.78, Palette.SurfaceSolidity)),
+        _ => Light ? Palette.Alpha(Palette.BgElevated, 0.96) : Color.FromArgb(245, 31, 33, 41),
+    };
+
+    /// <summary>录屏设置面板底色。</summary>
+    public Color SettingsFill => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism => Palette.BgBase,
+        AppTheme.Pixel or AppTheme.Blueprint => Palette.BgElevated,
+        AppTheme.Glass => Palette.OpaqueComposite(Palette.BgElevated, Palette.BgBase),
+        _ => Light ? Palette.BgElevated : Color.FromArgb(255, 36, 38, 46),
+    };
+
+    public Color PanelStroke => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism => Palette.TextPrimary,
+        AppTheme.Pixel => Palette.Border,
+        AppTheme.Blueprint => Palette.Alpha(Palette.AccentSecondary, 0.64),
+        AppTheme.Glass => Color.FromArgb(20, 0, 0, 0),
+        _ => Light ? Color.FromArgb(26, 0, 0, 0) : Color.FromArgb(36, 255, 255, 255),
+    };
+
+    public Color ChipFill => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism or AppTheme.Pixel => Palette.BgHighlight,
+        AppTheme.Blueprint => Palette.Alpha(Palette.BgHighlight, 0.90),
+        AppTheme.Glass => Palette.Alpha(Color.FromArgb(255, 255, 255, 255), ThemeSurfaceOpacity.Alpha(0.50, Palette.SurfaceSolidity)),
+        _ => Light ? Palette.BgHighlight : Color.FromArgb(26, 255, 255, 255),
+    };
+
+    public Color LabelColor => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism or AppTheme.Pixel or AppTheme.Blueprint or AppTheme.Glass => Palette.TextPrimary,
+        _ => Light ? Palette.TextPrimary : Color.FromArgb(235, 255, 255, 255),
+    };
+
+    public Color LabelMuted => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism or AppTheme.Pixel or AppTheme.Blueprint or AppTheme.Glass => Palette.TextMuted,
+        _ => Light ? Palette.TextMuted : Color.FromArgb(184, 255, 255, 255),
+    };
+
+    public Color ButtonFill => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism or AppTheme.Pixel or AppTheme.Blueprint => Palette.BgHighlight,
+        _ => Light ? Palette.BgHighlight : Color.FromArgb(31, 255, 255, 255),
+    };
+
+    public Color ButtonPressed => Palette.ThemeId switch
+    {
+        AppTheme.Brutalism or AppTheme.Pixel or AppTheme.Blueprint => Palette.BgHover,
+        _ => Light ? Palette.BgHover : Color.FromArgb(51, 255, 255, 255),
+    };
+
+    public Color TrackIdle => Light ? Color.FromArgb(31, 0, 0, 0) : Color.FromArgb(41, 255, 255, 255);
+    public Color SwatchRing => Light ? Color.FromArgb(46, 0, 0, 0) : Color.FromArgb(71, 255, 255, 255);
+    public Color SwatchRingSelected => Light ? Color.FromArgb(140, 0, 0, 0) : Color.FromArgb(255, 255, 255, 255);
+    /// <summary>浅色主题阴影要轻：mac 取 min(0.16, 常规 × 0.35)。</summary>
+    public double ShadowOpacity(double regular) => Light ? Math.Min(0.16, regular * 0.35) : regular;
+
+    /// <summary>浮层底板：按主题圆角，描边 panelStroke，带主题阴影。</summary>
+    public Grid Panel(UIElement content, Thickness padding, double radius = 12, Color? fill = null)
+    {
+        var effectiveRadius = Palette.ThemeId == AppTheme.Blueprint
+            ? Math.Min(radius, Palette.CardCorner)
+            : (Palette.CardCorner == 0 ? 0 : radius);
+        var panelFill = fill ?? PanelFill;
+        var surface = new Border
+        {
+            Padding = padding,
+            CornerRadius = new CornerRadius(effectiveRadius),
+            Background = Palette.Brush(panelFill),
+            BorderBrush = Palette.Brush(PanelStroke),
+            BorderThickness = new Thickness(1),
+            Child = content,
+        };
+        var shadowHost = new Border();
+        Palette.ApplyShadow(
+            new RoundedShadow(shadowHost, (float)effectiveRadius),
+            Palette,
+            panelFill,
+            radius: 14,
+            opacity: Palette.ElevatedShadowOpacity <= 0 ? 0 : ShadowOpacity(0.45),
+            offsetY: 6);
+        var host = new Grid();
+        host.Children.Add(shadowHost);
+        host.Children.Add(surface);
+        return host;
+    }
+
+    public TextBlock Text(string text, double size, Color color, bool semibold = true)
+    {
+        var label = Label(text, size, color, semibold ? FontWeights.SemiBold : FontWeights.Medium);
+        label.VerticalAlignment = VerticalAlignment.Center;
+        return label;
+    }
+
+    public Rectangle Divider() => new() { Width = 1, Height = 16, Fill = Palette.Brush(PanelStroke), VerticalAlignment = VerticalAlignment.Center };
+
+    /// <summary>工具按钮：28×28 圆形，图标 15；选中时填强调色。</summary>
+    public CaptureButton ToolButton(string glyph, string title, Action action) =>
+        new(this, Glyph(glyph, 15, LabelColor), title, action, square: true);
+
+    /// <summary>带文字的胶囊按钮（“取消”“开始录制”“停止”）。</summary>
+    public CaptureButton TextButton(string text, string title, Action action, string? glyph = null)
+    {
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        if (glyph is not null) content.Children.Add(Glyph(glyph, 12, LabelColor));
+        content.Children.Add(Text(text, 12, LabelColor));
+        return new CaptureButton(this, content, title, action, square: false);
+    }
+
+    /// <summary>小胶囊底（mac screenshotChipSurface）：左右 6、上下 3。</summary>
+    public Border Chip(params UIElement[] children)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        foreach (var child in children) row.Children.Add(child);
+        return new Border
+        {
+            Padding = new Thickness(7, 3, 7, 3),
+            CornerRadius = new CornerRadius(Palette.CardCorner == 0 ? 0 : Math.Min(11, Palette.PillCorner)),
+            Background = Palette.Brush(ChipFill),
+            Child = row,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+    }
+
+    /// <summary>
+    /// 带图标和标题的滑块胶囊。mac 的标签是 8pt，Windows 最小字号 10（DESIGN 第 1 节），这里取 10。
+    /// </summary>
+    public Border SliderChip(string glyph, string title, double minimum, double maximum, double value, double width, Action<double> changed, Func<double, string>? format = null)
+    {
+        var slider = new CompactSlider(this, minimum, maximum, value, width);
+        var parts = new List<UIElement> { Glyph(glyph, 10, LabelColor), Text(title, 10, LabelColor) };
+        if (format is not null)
+        {
+            var number = Text(format(value), 10, Palette.Accent);
+            number.Width = 18;
+            number.TextAlignment = TextAlignment.Right;
+            parts.Add(number);
+            slider.Changed += next => number.Text = format(next);
+        }
+        slider.Changed += changed;
+        parts.Add(slider.Element);
+        var chip = Chip([.. parts]);
+        ToolTipService.SetToolTip(chip, title);
+        return chip;
+    }
+
+    public Border ToggleChip(UIElement lead, string title, bool value, Action<bool> changed, string tooltip)
+    {
+        var toggle = new CompactToggle(this, value, title);
+        toggle.Changed += changed;
+        var chip = Chip(lead, Text(title, 10, LabelColor), toggle.Element);
+        ToolTipService.SetToolTip(chip, tooltip);
+        return chip;
+    }
+
+    /// <summary>录屏设置里的单选胶囊（mac ScreenshotChoiceButtonStyle）。</summary>
+    public ChoiceGroup Choices(string[] titles, int selected, Action<int> changed, double horizontalPadding = 10) =>
+        new(this, titles, selected, changed, horizontalPadding);
+}
+
+/// <summary>截图浮层里的按钮：Border 拼的，悬停、按下、选中、禁用由代码切换颜色。</summary>
+internal sealed class CaptureButton
+{
+    private readonly CaptureChrome _chrome;
+    private readonly FrameworkElement _content;
+    private bool _selected;
+    private bool _enabled = true;
+    private bool _pressed;
+
+    public CaptureButton(CaptureChrome chrome, FrameworkElement content, string title, Action action, bool square)
+    {
+        _chrome = chrome;
+        _content = content;
+        content.HorizontalAlignment = HorizontalAlignment.Center;
+        content.VerticalAlignment = VerticalAlignment.Center;
+        Element = new Border
+        {
+            Height = 28,
+            MinWidth = 28,
+            Width = square ? 28 : double.NaN,
+            Padding = new Thickness(square ? 0 : 10, 0, square ? 0 : 10, 0),
+            CornerRadius = new CornerRadius(chrome.Palette.CardCorner == 0 ? 0 : Math.Min(14, chrome.Palette.PillCorner)),
+            Child = content,
+        };
+        Element.PointerPressed += (_, args) => { _pressed = true; Paint(); args.Handled = true; };
+        Element.PointerReleased += (_, args) => { _pressed = false; Paint(); args.Handled = true; };
+        Element.PointerExited += (_, _) => { _pressed = false; Paint(); };
+        Element.PointerCaptureLost += (_, _) => { _pressed = false; Paint(); };
+        Element.Tapped += (_, args) =>
+        {
+            args.Handled = true;
+            if (_enabled) action();
+        };
+        Element.DoubleTapped += (_, args) => args.Handled = true;
+        ToolTipService.SetToolTip(Element, title);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Element, title);
+        Paint();
+    }
+
+    public Border Element { get; }
+
+    public bool Selected
+    {
+        get => _selected;
+        set { _selected = value; Paint(); }
+    }
+
+    public bool Enabled
+    {
+        get => _enabled;
+        set { _enabled = value; Paint(); }
+    }
+
+    public void SetTooltip(string title)
+    {
+        ToolTipService.SetToolTip(Element, title);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Element, title);
+    }
+
+    private void Paint()
+    {
+        var palette = _chrome.Palette;
+        Element.Background = Palette.Brush(_selected ? palette.Accent : _pressed ? _chrome.ButtonPressed : _chrome.ButtonFill);
+        Element.Opacity = _enabled ? 1 : 0.45;
+        var foreground = Palette.Brush(_selected ? palette.AccentForeground : _chrome.LabelColor);
+        Recolor(_content, foreground);
+    }
+
+    private static void Recolor(UIElement element, Brush brush)
+    {
+        switch (element)
+        {
+            case FontIcon icon: icon.Foreground = brush; break;
+            case TextBlock text: text.Foreground = brush; break;
+            case Panel panel: foreach (var child in panel.Children) Recolor(child, brush); break;
+        }
+    }
+}
+
+/// <summary>mac ScreenshotCompactSlider：2 像素轨道 + 强调色进度 + 8 像素白色圆点，点按或拖动设值。</summary>
+internal sealed class CompactSlider
+{
+    private readonly double _minimum;
+    private readonly double _maximum;
+    private readonly double _width;
+    private readonly Rectangle _fill;
+    private readonly Ellipse _knob;
+    private double _value;
+    private bool _dragging;
+
+    public CompactSlider(CaptureChrome chrome, double minimum, double maximum, double value, double width)
+    {
+        _minimum = minimum;
+        _maximum = maximum;
+        _width = width;
+        var track = new Rectangle { Width = width, Height = 2, RadiusX = 1, RadiusY = 1, Fill = Palette.Brush(chrome.TrackIdle) };
+        _fill = new Rectangle { Height = 2, RadiusX = 1, RadiusY = 1, Fill = Palette.Brush(chrome.Palette.Accent) };
+        _knob = new Ellipse { Width = 8, Height = 8, Fill = Palette.Brush(Color.FromArgb(255, 255, 255, 255)), Stroke = Palette.Brush(Color.FromArgb(56, 0, 0, 0)), StrokeThickness = 0.5 };
+        Canvas.SetTop(track, 6); Canvas.SetTop(_fill, 6); Canvas.SetTop(_knob, 3);
+        Element = new Canvas { Width = width, Height = 14, Background = Palette.Brush(Color.FromArgb(0, 0, 0, 0)), VerticalAlignment = VerticalAlignment.Center };
+        Element.Children.Add(track);
+        Element.Children.Add(_fill);
+        Element.Children.Add(_knob);
+        Element.PointerPressed += (_, args) =>
+        {
+            _dragging = true;
+            Element.CapturePointer(args.Pointer);
+            Set(args.GetCurrentPoint(Element).Position.X);
+            args.Handled = true;
+        };
+        Element.PointerMoved += (_, args) => { if (_dragging) { Set(args.GetCurrentPoint(Element).Position.X); args.Handled = true; } };
+        Element.PointerReleased += (_, args) => { _dragging = false; Element.ReleasePointerCapture(args.Pointer); args.Handled = true; };
+        Element.PointerCaptureLost += (_, _) => _dragging = false;
+        Element.DoubleTapped += (_, args) => args.Handled = true;
+        Element.Tapped += (_, args) => args.Handled = true;
+        _value = Math.Clamp(value, minimum, maximum);
+        Layout();
+    }
+
+    public Canvas Element { get; }
+
+    public event Action<double>? Changed;
+
+    private void Set(double x)
+    {
+        var next = _minimum + (_maximum - _minimum) * Math.Clamp(x / _width, 0, 1);
+        if (Math.Abs(next - _value) < 1e-9) return;
+        _value = next;
+        Layout();
+        Changed?.Invoke(next);
+    }
+
+    private void Layout()
+    {
+        var fraction = _maximum == _minimum ? 0 : (_value - _minimum) / (_maximum - _minimum);
+        _fill.Width = Math.Max(2, _width * fraction);
+        Canvas.SetLeft(_knob, _width * fraction - 4);
+    }
+}
+
+/// <summary>mac ScreenshotCompactToggle：20×12 胶囊开关，白色 8 像素圆钮。</summary>
+internal sealed class CompactToggle
+{
+    private readonly CaptureChrome _chrome;
+    private readonly Border _track;
+    private readonly Ellipse _knob;
+    private bool _value;
+
+    public CompactToggle(CaptureChrome chrome, bool value, string title)
+    {
+        _chrome = chrome;
+        _value = value;
+        _knob = new Ellipse { Width = 8, Height = 8, Fill = Palette.Brush(Color.FromArgb(255, 255, 255, 255)), Margin = new Thickness(2, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
+        _track = new Border { Width = 20, Height = 12, CornerRadius = new CornerRadius(6), Child = _knob, VerticalAlignment = VerticalAlignment.Center };
+        _track.Tapped += (_, args) =>
+        {
+            args.Handled = true;
+            _value = !_value;
+            Paint();
+            Changed?.Invoke(_value);
+        };
+        _track.DoubleTapped += (_, args) => args.Handled = true;
+        _track.PointerPressed += (_, args) => args.Handled = true;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_track, title);
+        Paint();
+    }
+
+    public Border Element => _track;
+
+    public event Action<bool>? Changed;
+
+    public bool Value
+    {
+        get => _value;
+        set { _value = value; Paint(); }
+    }
+
+    private void Paint()
+    {
+        _track.Background = Palette.Brush(_value ? _chrome.Palette.Accent : _chrome.TrackIdle);
+        _knob.HorizontalAlignment = _value ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+    }
+}
+
+/// <summary>一组互斥的胶囊选项，选中项填强调色。</summary>
+internal sealed class ChoiceGroup
+{
+    private readonly CaptureChrome _chrome;
+    private readonly List<(Border Chip, TextBlock Text)> _items = [];
+    private int _selected;
+    private bool _enabled = true;
+
+    public ChoiceGroup(CaptureChrome chrome, string[] titles, int selected, Action<int> changed, double horizontalPadding)
+    {
+        _chrome = chrome;
+        _selected = selected;
+        Element = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        for (var index = 0; index < titles.Length; index++)
+        {
+            var itemIndex = index;
+            var text = chrome.Text(titles[index], 11, chrome.LabelMuted);
+            var chip = new Border { Padding = new Thickness(horizontalPadding, 4, horizontalPadding, 4), CornerRadius = new CornerRadius(chrome.Palette.CardCorner == 0 ? 0 : Math.Min(11, chrome.Palette.PillCorner)), Child = text };
+            chip.Tapped += (_, args) =>
+            {
+                args.Handled = true;
+                if (!_enabled) return;
+                Selected = itemIndex;
+                changed(itemIndex);
+            };
+            chip.PointerPressed += (_, args) => args.Handled = true;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(chip, titles[index]);
+            _items.Add((chip, text));
+            Element.Children.Add(chip);
+        }
+        Paint();
+    }
+
+    public StackPanel Element { get; }
+
+    public int Selected
+    {
+        get => _selected;
+        set { _selected = value; Paint(); }
+    }
+
+    public bool Enabled
+    {
+        get => _enabled;
+        set { _enabled = value; Element.Opacity = value ? 1 : 0.45; }
+    }
+
+    private void Paint()
+    {
+        for (var index = 0; index < _items.Count; index++)
+        {
+            var selected = index == _selected;
+            _items[index].Chip.Background = Palette.Brush(selected ? _chrome.Palette.Accent : _chrome.ButtonFill);
+            _items[index].Text.Foreground = Palette.Brush(selected ? _chrome.Palette.AccentForeground : _chrome.LabelMuted);
+        }
+    }
+}
+
+/// <summary>圆角矩形几何。WinUI 的 RectangleGeometry 没有圆角，遮罩挖洞要自己拼路径。</summary>
+internal static class RoundedGeometry
+{
+    public static PathFigure Figure(Rect rect, double radius)
+    {
+        var r = Math.Max(0, Math.Min(radius, Math.Min(rect.Width, rect.Height) / 2));
+        var figure = new PathFigure { StartPoint = new Point(rect.Left + r, rect.Top), IsClosed = true, IsFilled = true };
+        void Line(double x, double y) => figure.Segments.Add(new LineSegment { Point = new Point(x, y) });
+        void Arc(double x, double y)
+        {
+            if (r > 0) figure.Segments.Add(new ArcSegment { Point = new Point(x, y), Size = new Size(r, r), SweepDirection = SweepDirection.Clockwise });
+        }
+        Line(rect.Right - r, rect.Top); Arc(rect.Right, rect.Top + r);
+        Line(rect.Right, rect.Bottom - r); Arc(rect.Right - r, rect.Bottom);
+        Line(rect.Left + r, rect.Bottom); Arc(rect.Left, rect.Bottom - r);
+        Line(rect.Left, rect.Top + r); Arc(rect.Left + r, rect.Top);
+        return figure;
+    }
+
+    /// <summary>外框减去内框（奇偶填充），用来画选区外的遮罩和边距那一圈。</summary>
+    public static PathGeometry Ring(Rect outer, double outerRadius, Rect inner, double innerRadius)
+    {
+        var geometry = new PathGeometry { FillRule = FillRule.EvenOdd };
+        geometry.Figures.Add(Figure(outer, outerRadius));
+        if (inner.Width > 0 && inner.Height > 0) geometry.Figures.Add(Figure(inner, innerRadius));
+        return geometry;
+    }
+}

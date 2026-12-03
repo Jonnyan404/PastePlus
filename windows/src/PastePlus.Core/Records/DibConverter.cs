@@ -1,0 +1,40 @@
+using System.Buffers.Binary;
+
+namespace PastePlus.Core.Records;
+
+/// <summary>
+/// 剪贴板里的 CF_DIB / CF_DIBV5 只有位图头和像素，没有 BMP 文件头。
+/// 补上 14 字节的 BITMAPFILEHEADER 后，就能交给系统图片解码器转成 PNG。
+/// </summary>
+public static class DibConverter
+{
+    private const int FileHeaderSize = 14;
+    private const int BiBitfields = 3;
+
+    public static byte[]? ToBmpFile(ReadOnlySpan<byte> dib)
+    {
+        if (dib.Length < 40) return null;
+        var headerSize = BinaryPrimitives.ReadInt32LittleEndian(dib);
+        if (headerSize < 40 || headerSize > dib.Length) return null;
+
+        var bitCount = BinaryPrimitives.ReadUInt16LittleEndian(dib[14..]);
+        var compression = BinaryPrimitives.ReadInt32LittleEndian(dib[16..]);
+        var colorsUsed = BinaryPrimitives.ReadInt32LittleEndian(dib[32..]);
+        if (bitCount > 32 || colorsUsed < 0) return null;
+
+        // BITMAPINFOHEADER（40 字节）使用 BI_BITFIELDS 时，三个颜色掩码跟在头后面；V4/V5 头已经包含掩码。
+        var masksSize = headerSize == 40 && compression == BiBitfields ? 12 : 0;
+        // 用 long 计算：位图头来自其他程序，颜色数过大时 int 乘法会溢出成看似合法的偏移。
+        long colorTableEntries = colorsUsed > 0 ? colorsUsed : bitCount <= 8 ? 1 << bitCount : 0;
+        var pixelOffset = FileHeaderSize + headerSize + masksSize + colorTableEntries * 4;
+        if (pixelOffset - FileHeaderSize > dib.Length) return null;
+
+        var file = new byte[FileHeaderSize + dib.Length];
+        file[0] = (byte)'B';
+        file[1] = (byte)'M';
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(2), file.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(10), (int)pixelOffset);
+        dib.CopyTo(file.AsSpan(FileHeaderSize));
+        return file;
+    }
+}

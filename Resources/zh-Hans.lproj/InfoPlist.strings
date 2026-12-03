@@ -1,0 +1,2 @@
+"NSScreenCaptureUsageDescription" = "PastePlus 需要屏幕录制权限以截取当前屏幕画面，供你框选、标注并复制或保存。";
+"NSMicrophoneUsageDescription" = "PastePlus 需要麦克风权限，以便在录屏时把你的讲解一起录进视频。";

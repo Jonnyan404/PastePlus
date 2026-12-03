@@ -1,0 +1,102 @@
+# Windows 版开发交接
+
+给接手 Windows 版开发的人（或 agent）看：与 mac 的差异、接下来做什么、在 Windows 上踩过的坑。
+环境安装、编译发布、验证清单见 [README.md](README.md)；界面设计规范见 [DESIGN.md](DESIGN.md)；与 mac 的对齐情况见 [PARITY.md](PARITY.md)。
+
+**完成一个阶段就更新“后续计划”；踩到新坑就补进“踩过的坑”。**
+
+---
+
+## 1. 与 mac 的差异
+
+- 删除确认框按用户要求放在面板内（与 mac 0.18.12 一致），未使用 DESIGN 第 8 节原先的 `ContentDialog`；确认按钮写「删除」，条数显示在说明里。设置里的「清空历史」也用同一确认框，mac 用系统 NSAlert。
+- 「发送反馈」不能像 mac 用 Mail 自动附带日志：mailto 不支持附件，改为同时打开日志文件夹，由用户拖入。
+- 托盘面板 360×440，比 mac 菜单栏面板宽；左右键在文本 / 收藏 / 待办 / 二维码标签里仍切换标签（Windows 已有习惯），图片网格里移动选择。
+
+
+## 2. 后续计划
+
+用户最新顺序（2026-11-10）：移除详细信息 → x64 支持 → 0.3.0 只做托盘多标签 → 截图及后续版本 → 最后待办与二维码。
+
+后续各阶段按 2026-11-14 的 x64 打包标准验收，不再依赖本机虚拟机；下列已完成阶段的运行验证是历史记录。
+
+本次优先项：晾衣架连续 Tab 闪退修复已随 0.10.2 发布（x64 打包、安装启动与连续 Tab 回归均通过），等待用户在原机器上确认不再退出；见“当前进度”。
+
+1. **风险验证（已完成）**：晾衣架需要的两项能力已在 WinUI 3 上验证——
+   - 透明窗口背景（卡片直接悬在桌面上）；
+   - 点击穿透（横杆区和工具条以外的区域，点击落到下层应用；使用 `SetWindowRgn`，拖动期间才临时开启整窗点穿）。
+   结论：真透明与跨进程点穿可用，无需半透明深色条退路；实现和边界见“当前进度”。
+2. **晾衣架形态（已完成，待本人验收）**：对照 mac `Sources/PastePlus/Clothesline*.swift`——横杆、木夹子、按记录 ID 固定的随机倾角、悬停摆正放大、
+   选中夹子变强调色、入场弹簧摆动、收起式工具条胶囊；点穿后以用户最后点进的应用为粘贴目标；
+   拖拽卡片到其他应用（接收拖放就直接放入，不接收则切到落点应用模拟粘贴）；设置 → 通用 → “历史面板形态”切换（卡片栏 / 晾衣架）。
+3. **其余历史增强与更新机制（已完成）**：收藏、快速操作、上下贴靠、右侧信息、分架构打包与签名更新的本地完整升级。
+4. **0.9.0 本轮交付已完成**：截图进阶、长截图、拼图、录屏、点击运镜、待办与二维码，以及 macOS 对齐自检和补充轮均已完成当前 x64 打包验收。平台跳过项、简化项和未验证项见 `PARITY.md`。后续由本人试用后处理反馈，不把 1.0 稳定性、ARM64 包或正式发布当成本次已完成；发布仍待本人授权（main 已于 2026-11-16 合并）。
+5. **0.10.0 对齐与性能（已发布，2026-11-19）**：见“当前进度”第一段；剩余差距（设计软件私有剪贴板格式、晾衣架拖出文件载荷、跨屏选区、拼图 / 钉图实时换主题、HDR）在 PARITY.md。
+6. **截图贴图清晰度（已合并 main，2026-11-20）**：`fix/windows-pin-image-clarity` 已补原始像素显示与定向检查；待做 x64 打包、Windows PNG 编解码检查与 Win11 1080p 实机对比，尚未发布。
+7. **截图复制入历史（已合并 main，2026-11-20）**：`fix/windows-screenshot-history` 待完成 x64 打包；Windows 上分别检查普通截图 / 标注截图 / 长截图复制后进入晾衣架，重复复制不产生多条记录。打包与运行验证完成后再决定合并和发布。
+
+界面规格（字号、间距、圆角、配色、动效、交互、文案和取舍原则）整理在 [DESIGN.md](DESIGN.md)，数值来自 mac Swift 源码；
+两者不一致时以 mac 源码为准并修正 DESIGN.md。文末有 Swift ↔ C# 文件对照。
+
+### UI 待打磨
+
+做功能时注意到、但这次没处理的界面细节记在这里（哪个界面、哪里不满意、可能的做法），留给 UI 审查统一处理。处理完就删掉。
+
+- 全部 6 套主题（`ink` / `paper` / `blueprint` / `glass` / `pixel` / `brutalism`，含流光玻璃 `DesktopAcrylicBackdrop` + 不透明度滑块、像素硬偏移阴影与直角、粗野主义无阴影高对比）及收藏夹界面（`FolderGridWindow`、`GroupCard`、`GroupEditorView`、`TrayWindow` 收藏夹网格）：当前仅完成 macOS 上单测与编译检查，尚未在 Windows 真机或 CI 截图（`ui-snapshots.ps1`）中核对各主题的视觉层次、字体行高、网格内边距、晾衣架错开纸片层次及 `FolderGridWindow` 弹出定位。
+
+---
+
+## 3. 踩过的坑
+
+### WinUI 3（纯代码、无 XAML、unpackaged）
+
+| 现象 | 原因与做法 |
+| :--- | :--- |
+| 一启动就崩，事件查看器：`Microsoft.UI.Xaml.dll`，`0xc000027b` | 没有 App.xaml 时 XAML 编译器不生成类型元数据。`App` 必须实现 `IXamlMetadataProvider`，转给 `XamlControlsXamlMetaDataProvider`（见 `App.cs`） |
+| 发布版一启动就崩：`Cannot locate resource from 'ms-appx:///Microsoft.UI.Xaml/Themes/themeresources.xaml'` | 没有 .xaml 文件时 `dotnet publish` 不复制本项目的 `PastePlus.pri`。csproj 里的 `PublishProjectPri` 目标负责补上 |
+| Native AOT 下 `(Style)Application.Current.Resources[...]` 抛 `InvalidCastException` | 原生创建的对象在 AOT 下只投影成 `DependencyObject`。用 `.As<T>()`（`WindowChrome.Style`）；托管代码自己 `new` 出来的对象强转没问题 |
+| WinAppSDK 2.6.4 里没有 `TitleBarTheme` | 标题栏深浅色用 DWM `DWMWA_USE_IMMERSIVE_DARK_MODE`（`WindowHelper.UseDarkTitleBar`），并在 `ActualThemeChanged` 时同步 |
+| 设定的窗口高度放不下内容，底边被裁 | 系统边框会占客户区。按 `AppWindow.Size - AppWindow.ClientSize` 补足（`HistoryWindow.PlaceOnCursorDisplay`） |
+| 发布目录 195 MB | 元包 `Microsoft.WindowsAppSDK` 会带进 AI / ML / Search / Widgets。只引用 `Microsoft.WindowsAppSDK.WinUI`；`CopyOutputSymbolsToPublishDirectory=false` 去掉 PDB |
+| macOS 上编译检查报“需要引用 Microsoft.WindowsAppSDK.Runtime” | 非 Windows 上 `WindowsAppSDKSelfContained=false`，csproj 里只在非 Windows 条件下引用 Runtime 包，不影响 Windows 发布 |
+| 透明背景画成黑色、创建系统 Compositor 失败 | WinUI 的队列是 `Microsoft.UI.Dispatching`，还需创建并保留 `Windows.System.DispatcherQueue`；透明画刷配合屏幕外空区域的 DWM blur-behind 才能逐像素合成 |
+| 图片拖放在 `SetStorageItems` 抛 `Failed to create a CCW` | 集合表达式、显式数组和 `List<IStorageItem>` 在当前配置下都无法封送；本阶段直接用 `SetBitmap(RandomAccessStreamReference.CreateFromFile(file))` 提供位图，不附带文件列表 |
+| `DisplayArea.FindAll().Select(...)` 枚举抛 `InvalidCastException` | 当前 WinRT 集合枚举投影不可用，用 `Count` 和索引读取显示器，不经 LINQ 枚举原生集合 |
+| `FileSavePicker.FileTypeChoices.Add` 在 AOT 下无法为 `List<string>` 创建 CCW | 截图第一阶段直接写系统下载目录，文件名包含时间和 UUID，并用 `CreateNew` 防止覆盖 |
+| 从隐藏托盘打开后粘贴目标变成系统托盘 | Windows 11 隐藏图标窗口类名为 `TopLevelWindowForOverflowXamlIsland`，与旧 `NotifyIconOverflowWindow` 一起排除，沿用之前激活的外部应用 |
+| 按 Esc 取消拖放后反而模拟粘贴 | 系统拖放循环会消费 `GetAsyncKeyState` 的低位；只在拖拽期间装低级键盘钩子记录 Esc，结束即卸载；面板的 Esc 快捷键在拖拽期间也不执行关闭 |
+| 0.9.2 双击即弹「启动失败：Index was outside the bounds of the array」 | 筛选列表加了一项，平行的颜色数组没跟着加（`HistoryWindow.BuildFilters`）。这类只在界面创建时才会触发的错误，macOS 上编译和单元测试都发现不了；x64 workflow 的冒烟测试会安装并启动一次，看 20 秒后进程是否还在、日志有无 `[ERROR]` |
+| Velopack `Setup.exe --installto` 指向非空目录时，把整个目录改名后替换 | 安装程序只交出空目录、不存在的目录或已有的 PastePlus 安装目录；选中整个盘或有其他文件的文件夹时在里面建 `PastePlus` 子文件夹（`FolderLocations.Resolve`） |
+| 晾衣架等透明窗口底色不透明（白 / 黑），阴影在窗口区域边缘被截断 | 只用 DWM blur-behind 在部分机器上无效。第一次显示前加 `WS_EX_LAYERED`、**不要**调用 `SetLayeredWindowAttributes`，再配透明 SystemBackdrop（`FloatingWindow.Prepare`） |
+| 阴影在元素边缘被生硬切断 / 出现深色矩形 | 把 `RoundedShadow` 的 LayerVisual 放大到元素外会把整块范围画成深色矩形，不要这样做；透明分层窗口里合成阴影也会画成深色块，那类窗口（晾衣架）不加阴影 |
+| 晾衣架格子被移除后仍可能收到入场 / 指针回调 | 入场计时器用 `UiTimer` 并退订，移除前停止 Composition 动画，后续指针回调不再启动动画；筛选刷新重建格子，同查询重开才复用整排。连续 Tab 的用户闪退仍待 Windows 回归确认 |
+| 无边框 WinUI 窗口客户区比窗口小 6px，全屏遮罩里的冻结画面错位、边缘一圈白框 | OverlappedPresenter 保留 3px `WS_DLGFRAME`，改样式会被改回。全屏遮罩把窗口外扩让客户区盖住屏幕；小浮窗用窗口区域裁掉细框 |
+| 1080p 截图贴图后文字比屏幕略糊，PNG 尺寸却正确 | 原始尺寸贴图仍按工作区缩小；全屏选区 + 默认留白 + 任务栏会让 100% 变成约 91.49%。截图贴图初始始终保留原始像素，超出的部分允许拖动；历史预览才自动适配工作区。图片直接用 `Image` 填充目标像素矩形，避免在原始像素与有效像素之间再套 `Viewbox` |
+| 录出的 MP4 上下颠倒 | Media Foundation 把未压缩 RGB 帧当作自下而上。输入类型设正的 `MF_MT_DEFAULT_STRIDE`（宽 × 4）声明自上而下，不用再翻转像素（`MediaWriter`），MediaChecks 有方向检查 |
+| 连续截图后私有内存一直涨（每次约 1.5 MB，闲置不回落） | WinUI 每新建、关闭一个窗口都会留下一些原生内存。截图遮罩改成每块屏幕一个隐藏复用的宿主窗口（`CaptureHost`），截图状态仍每次新建；宿主按屏幕位置和 DPI 配对复用，不让隐藏窗口换到缩放不同的屏幕 |
+| CI 截图里看不到录屏浮条、倒计时和选区框 | 它们设置了 `WDA_EXCLUDEFROMCAPTURE`，截屏同样截不到；CI 设置 `PASTEPLUS_CAPTURE_VISIBLE=1` 跳过排除 |
+| PowerShell 7 的 `Start-Process -Wait` 一直不返回 | 它会等整个进程树，Velopack 装完启动的 PastePlus 不会退出。用 `-PassThru` 再 `WaitForExit(毫秒)` |
+
+### Win32 / 系统行为
+
+| 现象 | 原因与做法 |
+| :--- | :--- |
+| 截图遮罩盖住全屏时，UIA `ElementFromPoint` 只能取到遮罩自己 | 按坐标找元素的 API 都先走 `WindowFromPoint`。改为用截图前的窗口快照找目标窗口，再对它 `AccessibleObjectFromWindow` + `accHitTest`（`CaptureElementDetector`）。跨进程无障碍调用可能被卡住的程序拖住，只能放后台线程并配合 `CoCancelCall` / 丢弃线程 |
+| 开机自启后、或设置窗口开着时，快捷键呼出的面板拿不到键盘焦点，输入落在原窗口 | 前台锁拒绝激活。`WindowHelper.BringToForeground`：失败时临时 `AttachThreadInput` 到前台线程再 `SetForegroundWindow` |
+| 托盘气泡通知完全看不到 | 勿扰 / 专注模式下旧式 `NIF_INFO` 气泡直接被丢弃。改用 `AppNotificationManager`：**必须先订阅 `NotificationInvoked` 再 `Register`**；卸载钩子里 `UnregisterAll` |
+| 全新系统上更新签名校验失败（`libsodium` 加载不了） | NSec 的 libsodium.dll 依赖 VC++ 运行库。已换成纯托管的 BouncyCastle（密钥格式不变，有 RFC 8032 测试向量） |
+| 开机自启开关在 Debug 版和发布版显示不一致 | 判断依据是 Run 项里的 exe 路径。测试时两个 exe 混用会残留 Run 项，注意清理 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PastePlus` |
+| CsWin32 生成的 `IDXGIOutputDuplication.AcquireNextFrame` 一超时就抛异常 | `allowMarshaling:false` 下返回 HRESULT 的方法默认失败即抛。需要自己判断返回值的方法写进 `NativeMethods.json` 的 `comInterop.preserveSigMethods` |
+| 桌面复制在 CI runner、远程桌面、UAC 安全桌面或显卡重置时不可用 / 中途失效（`ACCESS_LOST`） | 先用 GDI 抓第一帧（桌面复制在画面变化前拿不到帧）；创建失败或连续失败几次，本次录屏整段改用 GDI（`ScreenGrabber`），录制不中断 |
+| 硬件 H.264 编码器能创建，写第一帧时失败 | 部分显卡驱动 / 没有显卡的机器上会这样。第一帧失败就关掉写入器，改用软件编码器重建（`ScreenRecorder`） |
+| 录屏声音比画面早 / 晚几百毫秒 | 音频时间轴的起点要和画面时钟同一刻定下：打开声卡、编码器都要时间，起点早于画面时钟就会整段错位。`_audioOrigin` 在画面时钟启动时才设，之前到达的音频包丢掉 |
+| 低级键盘 / 鼠标钩子线程偶发 `ObjectDisposedException` | 钩子线程启动慢时会晚于 `Dispose` 才 `Set` 就绪信号。`ManualResetEventSlim` 不释放（`InputMonitor`、`AudioCapture`） |
+| 读 GIF 像素颜色通道错位 | `BitmapDecoder.GetPixelDataAsync()` 不指定格式时 GIF 返回 RGBA。读像素时显式要 `BitmapPixelFormat.Bgra8`（MediaChecks） |
+
+### 工程约定
+
+- 部分 .cs 文件带 UTF-8 BOM，部分不带：用脚本改文件时保持原样，不要统一加或去。
+- ARM64 机器上编译运行加 `-p:Platform=ARM64`（csproj 会据此选 `win-arm64`）。
+- Native AOT 需要 VS Build Tools 的 C++ 工具（ARM64 要勾 ARM64 生成工具）。
+
+---

@@ -1,0 +1,87 @@
+name: Windows UI snapshots
+
+# 不重新编译：取某次 Windows x64 打包产物里的安装程序，装到 runner 上，实际操作一遍界面并截屏。
+# 在开发分支上改了 scripts/ci/ui-snapshots.ps1 时自动运行（取最近一次成功的打包），也可以手动指定 run id。
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - windows/scripts/ci/**
+      - .github/workflows/windows-ui-snapshots.yml
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Windows x64 package 的 run id（留空取最近一次成功的）'
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  snapshots:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      # CI 截图与回归脚本不请求正式更新源，避免临时 runner 污染统计日志。
+      PASTEPLUS_DISABLE_UPDATES: '1'
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $id = '${{ inputs.run_id }}'
+          if (-not $id) { $id = gh run list --repo $env:GITHUB_REPOSITORY --workflow windows-x64-package.yml --status success --limit 1 --json databaseId -q '.[0].databaseId' }
+          "RUN_ID=$id" >> $env:GITHUB_ENV
+          Write-Host "使用打包 run $id"
+          $sha = gh run view $id --repo $env:GITHUB_REPOSITORY --json headSha -q .headSha
+          gh run download $id --repo $env:GITHUB_REPOSITORY -n "PastePlus-windows-x64-$sha" -D package
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path package/PastePlus-win-Installer.exe)) {
+            # 产物上传常被存储配额拦住：改用最新 Windows 正式版 Release 里的安装程序。
+            $global:LASTEXITCODE = 0
+            $tag = gh release list --repo $env:GITHUB_REPOSITORY --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("windows-v"))][0].tagName'
+            Write-Host "打包产物不可用，改用 Release $tag"
+            "RUN_ID=$tag" >> $env:GITHUB_ENV
+            New-Item -ItemType Directory -Force package | Out-Null
+            gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern '*-x64-Setup.exe' -D package
+            if ($LASTEXITCODE -ne 0) { throw "无法下载 $tag 的安装程序" }
+            Move-Item (Get-ChildItem package -Filter '*-x64-Setup.exe')[0].FullName package/PastePlus-win-Installer.exe
+          }
+          Get-ChildItem package
+      - name: Install
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-ui'
+          $installer = Start-Process package/PastePlus-win-Installer.exe -ArgumentList '--silent', '--installto', (Join-Path $root 'App'), '--datadir', (Join-Path $root 'Data') -PassThru
+          if (-not $installer.WaitForExit(300000)) { throw '安装程序超时' }
+          if ($installer.ExitCode -ne 0) { throw "安装程序退出代码 $($installer.ExitCode)" }
+          Start-Sleep -Seconds 5
+          Get-Process PastePlus -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: Pin size check
+        if: always()
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-ui'
+          pwsh -NoProfile -STA -File scripts/ci/pin-size-check.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data')
+          if ($LASTEXITCODE -ne 0) { throw '钉图尺寸检查失败' }
+      - name: Favorite regression
+        if: always()
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-ui'
+          pwsh -NoProfile -STA -File scripts/ci/history-favorite-regression.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data')
+          if ($LASTEXITCODE -ne 0) { throw '收藏回归失败' }
+      - name: UI snapshots
+        if: always()
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-ui'
+          pwsh -NoProfile -STA -File scripts/ci/ui-snapshots.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data') -Out (Join-Path $env:RUNNER_TEMP 'ui-snapshots')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-snapshots-${{ env.RUN_ID }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ui-snapshots/
+          if-no-files-found: warn
+          retention-days: 14

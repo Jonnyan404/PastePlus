@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 构建机上用的命令行工具：生成 Ed25519 密钥对、给更新索引签名。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\PastePlus.Updates\PastePlus.Updates.csproj" />
+    <Compile Include="..\..\src\PastePlus.App\UpdateConfig.cs" Link="UpdateConfig.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,44 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:PastePlus}",
+      "name": "Debug PastePlus",
+      "target": "PastePlus",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug PastePlus"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:PastePlus}",
+      "name": "Release PastePlus",
+      "target": "PastePlus",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release PastePlus"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:PastePlus}",
+      "name": "Debug PastePlusCoreBehaviorTests",
+      "target": "PastePlusCoreBehaviorTests",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug PastePlusCoreBehaviorTests"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:PastePlus}",
+      "name": "Release PastePlusCoreBehaviorTests",
+      "target": "PastePlusCoreBehaviorTests",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release PastePlusCoreBehaviorTests"
+    }
+  ]
+}

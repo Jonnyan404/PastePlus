@@ -1,0 +1,1286 @@
+using Microsoft.UI;
+using Microsoft.UI.Input;
+using Microsoft.UI.Text;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using PastePlus.Core.Diagnostics;
+using PastePlus.Core.Models;
+using PastePlus.Core.Platform;
+using PastePlus.Core.Presentation;
+using PastePlus.Core.Services;
+using PastePlus.Core.Settings;
+using PastePlus.Native.Windowing;
+using Windows.Foundation;
+using Windows.Graphics;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Core;
+using static PastePlus.App.Views.PanelControls;
+
+namespace PastePlus.App.Views;
+
+/// <summary>
+/// 历史面板，贴在鼠标所在屏幕的底边、铺满宽度，从底部滑入。有两种形态（与 mac 版相同）：
+/// 标准卡片栏——上方工具栏（回到最新、搜索、筛选、条数、设置、关闭），下方横向滚动的卡片；
+/// 晾衣架——透明背景，卡片夹在横杆上，工具条收成胶囊悬浮在上方（见 HistoryWindow.Clothesline.cs）。
+/// 查询、选择、键盘和粘贴两种形态共用。窗口创建后一直保留，只切换显示和隐藏，让呼出尽可能快；
+/// 切换形态时由 App 重新创建窗口。
+/// </summary>
+public sealed partial class HistoryWindow : Window
+{
+    private const int PageSize = 100;
+    /// <summary>
+    /// 复用卡片的上限。面板常驻（重开速度优先于省内存），换筛选、清空搜索时已有卡片直接拿来用；
+    /// 超过上限时丢掉最久没显示过的。
+    /// </summary>
+    private const int CardCacheLimit = 240;
+    private const double HeaderHeight = 44;
+    private const double CardStripPadding = 12;
+    private static readonly TimeSpan SlideIn = TimeSpan.FromMilliseconds(160);
+    private static readonly TimeSpan SlideOut = TimeSpan.FromMilliseconds(125);
+    private static readonly TimeSpan BannerDuration = TimeSpan.FromSeconds(4);
+
+    private static (string Title, HistoryFilter Filter)[] Filters =>
+    [
+        (L("全部", "All"), HistoryFilter.All),
+        (L("文本", "Text"), HistoryFilter.Text),
+        (L("链接", "Links"), HistoryFilter.Link),
+        (L("图片", "Images"), HistoryFilter.Image),
+        (L("收藏", "Starred"), HistoryFilter.All),
+        (L("文件", "Files"), HistoryFilter.File),
+    ];
+
+    private readonly HistoryService _history;
+    private readonly SettingsService _settings;
+    private readonly IPasteTarget _pasteTarget;
+    private readonly ForegroundWatcher _foreground;
+    private readonly EventHandler _foregroundChanged;
+    private bool _trackingTarget;
+    private readonly Grid _root = new();
+    private readonly WindowSlide _slide;
+    private readonly Debouncer _searchDelay;
+    private readonly UiTimer _bannerTimer;
+    private readonly List<IPanelCard> _items = [];
+    private readonly Dictionary<Guid, HistoryCard> _cardCache = [];
+    private int _loadedRecordCount;
+    private long _cardStamp;
+    /// <summary>当前卡片对应的查询和历史版本；两者都没变时重开面板不必重新查询、重建卡片。</summary>
+    private HistoryQuery? _renderedQuery;
+    private long _renderedVersion = -1;
+    private MenuFlyout? _activeContextMenu;
+    private bool _contextMenuOpen;
+    private bool _pendingReload;
+    private bool _pendingKeepSelection;
+    private TypedEventHandler<AppWindow, AppWindowClosingEventArgs>? _closing;
+    private TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs>? _activated;
+    private double _scale = 1;
+    private readonly List<FilterPill> _filterPills = [];
+    private Palette _palette = Palette.Paper;
+    private TextBox _search = null!;
+    private Border _searchPill = null!;
+    private TextBlock _count = null!;
+    private ScrollViewer _scroller = null!;
+    private StackPanel _list = null!;
+    private Grid _body = null!;
+    private Border? _empty;
+    private Border? _banner;
+    private int _filterIndex;
+    private int _selected = -1;
+    private bool _hasMore;
+    private bool _loadingMore;
+    private WindowHandle _target;
+    private CancellationTokenSource? _query;
+    private RectInt32 _frame;
+    private bool _hiding;
+    private bool _destroying;
+    private readonly EventHandler _historyChanged;
+
+    public HistoryWindow(HistoryService history, SettingsService settings, IPasteTarget pasteTarget, ForegroundWatcher foreground, HistoryPanelStyle style)
+    {
+        _history = history;
+        _settings = settings;
+        _pasteTarget = pasteTarget;
+        _foreground = foreground;
+        Style = style;
+        _clothesline = style == HistoryPanelStyle.Clothesline;
+        _slide = new WindowSlide(AppWindow, DispatcherQueue);
+        _searchDelay = new Debouncer(DispatcherQueue, TimeSpan.FromMilliseconds(120), () => Reload());
+        _bannerTimer = new UiTimer(DispatcherQueue, BannerDuration, HideBanner);
+        _collapseTimer = new UiTimer(DispatcherQueue, ToolbarCollapseDelay, CollapseToolbarIfIdle);
+        // 晾衣架显示期间，用户点穿面板进入的应用就是粘贴目标：跟随系统的前台切换通知，不再定时轮询。
+        _foregroundChanged = (_, _) => { if (_trackingTarget) RememberExternalTarget(); };
+        _foreground.Changed += _foregroundChanged;
+
+        // PreviewKeyDown 先于输入框处理按键，这样焦点在搜索框里时方向键、回车也能操作卡片。
+        _root.PreviewKeyDown += OnPreviewKeyDown;
+        Content = _root;
+        BuildChrome();
+
+        _historyChanged = (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_destroying && AppWindow.IsVisible) Reload(keepSelection: true);
+        });
+        _history.Changed += _historyChanged;
+
+        ConfigureWindow();
+    }
+
+    /// <summary>面板隐藏后才需要提示的消息（例如只复制未粘贴），由 App 转成系统通知。</summary>
+    public event EventHandler<string>? Notice;
+
+    /// <summary>点击了工具栏上的“设置”。</summary>
+    public event EventHandler? SettingsRequested;
+
+    /// <summary>由 App 统一持有钉图窗口，切换历史面板形态不会关闭钉图。</summary>
+    public event EventHandler<ClipboardRecord>? PinRequested;
+    public event EventHandler<ClipboardRecord>? TodoRequested;
+    public event EventHandler<ClipboardRecord>? QrRequested;
+    public event EventHandler<ClipboardRecord>? CollageRequested;
+
+    public HistoryPanelStyle Style { get; }
+
+    /// <summary>快速操作在面板打开时沿用面板的外部粘贴目标。</summary>
+    public WindowHandle QuickActionTarget => AppWindow.IsVisible ? PasteTargetWindow : _pasteTarget.CaptureForeground();
+
+    public void ApplyPreferences()
+    {
+        if (AppWindow.IsVisible) PlaceOnCursorDisplay();
+    }
+
+    public void HideForQuickAction() => HideNow();
+
+    /// <summary>真正关闭窗口（切换形态时由 App 调用）；平时的关闭操作只隐藏。</summary>
+    public void Destroy()
+    {
+        _destroying = true;
+        _history.Changed -= _historyChanged;
+        if (_closing is not null) AppWindow.Closing -= _closing;
+        if (_activated is not null) Activated -= _activated;
+        CloseActiveMenus();
+        _pendingReload = false;
+        _pendingKeepSelection = false;
+        _query?.Cancel();
+        _query?.Dispose();
+        _query = null;
+        _bannerTimer.Dispose();
+        _collapseTimer.Dispose();
+        _searchDelay.Dispose();
+        _trackingTarget = false;
+        _foreground.Changed -= _foregroundChanged;
+        _dragCancellation?.Dispose();
+        _slide.Dispose();
+        _folderGrid?.Destroy();
+        _folderGrid = null;
+        ClearCardCache();
+        Close();
+    }
+
+    private nint Hwnd => Win32Interop.GetWindowFromWindowId(AppWindow.Id);
+
+    private IPanelCard? SelectedItem => _selected >= 0 && _selected < _items.Count ? _items[_selected] : null;
+
+    private ClipboardRecord? Selected => SelectedItem is HistoryCard card ? card.Record : null;
+
+    private void ConfigureWindow()
+    {
+        Title = "PastePlus";
+        var presenter = OverlappedPresenter.Create();
+        presenter.IsResizable = false;
+        presenter.IsMaximizable = false;
+        presenter.IsMinimizable = false;
+        presenter.IsAlwaysOnTop = true;
+        // 晾衣架没有边框，背景完全透明，只让有内容的区域接收鼠标。
+        presenter.SetBorderAndTitleBar(hasBorder: !_clothesline, hasTitleBar: false);
+        AppWindow.SetPresenter(presenter);
+        AppWindow.IsShownInSwitchers = false; // 不出现在任务栏和 Alt+Tab 里
+        // 晾衣架改成纯弹出窗口：OverlappedPresenter 去边框后仍留着细边框，Windows 11 会沿整个窗口画描边和阴影。
+        if (_clothesline)
+        {
+            FloatingWindow.Prepare(this);
+        }
+        else WindowHelper.SetRoundedCorners(Hwnd, _palette.PanelCorner > 0);
+
+        // Alt+F4 等关闭操作只隐藏，不销毁窗口。
+        _closing = (_, args) =>
+        {
+            if (_destroying) return;
+            args.Cancel = true;
+            Hide();
+        };
+        AppWindow.Closing += _closing;
+        _activated = (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated) OnDeactivated();
+        };
+        Activated += _activated;
+    }
+
+    private void OnDeactivated()
+    {
+        if (_folderGrid?.IsOpen == true || _groupEditor is not null || _deleteDialog is not null || _toolbarMenuOpen || _contextMenuOpen) return;
+        if (_clothesline)
+        {
+            // 用户点穿面板进了下层应用：它就是之后的粘贴目标。焦点切换完成后再读前台窗口。
+            DispatcherQueue.TryEnqueue(RememberExternalTarget);
+            // 拖拽中、或点在面板范围内（透明区域点穿）都不收起，与 mac 版一致。
+            if (_dragging || CursorInsideFrame()) return;
+        }
+        if (_settings.Current.AutoHidePanels) Hide();
+    }
+
+    public void ApplyTheme(AppTheme theme)
+    {
+        var palette = Palette.For(theme, _settings.Current.SurfaceSolidityFor(theme));
+        if (palette == _palette) return;
+        _palette = palette;
+        _folderGrid?.ClosePopup(refocusParent: false);
+        BuildChrome();
+        if (AppWindow.IsVisible)
+        {
+            Reload(keepSelection: true);
+            FocusInput();
+        }
+    }
+
+    public void ApplyLanguage()
+    {
+        _folderGrid?.ClosePopup(refocusParent: false);
+        ClearCardCache();
+        _renderedVersion = -1;
+        BuildChrome();
+        if (AppWindow.IsVisible)
+        {
+            Reload(keepSelection: true);
+            FocusInput();
+        }
+    }
+
+    public void Toggle()
+    {
+        // 正在滑出时再按快捷键，视为重新呼出。
+        if (AppWindow.IsVisible && !_hiding) Hide();
+        else Show();
+    }
+
+    public void Show()
+    {
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        // 先记下当前前台窗口，粘贴时要切回去。
+        _target = _pasteTarget.CaptureForeground();
+        _recentTarget = default;
+        _folderGrid?.ClosePopup(refocusParent: false);
+        CloseGroupEditor(refocus: false);
+        CloseDeleteConfirmation(refocus: false);
+        ExitMultiSelect(refreshCards: false);
+        _search.Text = "";
+        SelectFilter(0, reload: false);
+        HideBanner();
+        _slide.Stop(); // 正在滑出时再次呼出：停下来，直接回到展开位置
+        _hiding = false;
+        var wasVisible = AppWindow.IsVisible;
+        PlaceOnCursorDisplay();
+        AppWindow.Show();
+        Activate();
+        WindowHelper.BringToForeground(Hwnd);
+        if (_clothesline)
+        {
+            BeginPresentation();
+            Log.Info($"晾衣架显示：{WindowHelper.DescribeStyle(Hwnd)}");
+        }
+        FocusInput();
+        Reload();
+        if (!wasVisible)
+        {
+            _slide.Run(HiddenPosition, new PointInt32(_frame.X, _frame.Y), SlideIn);
+        }
+        if (started.ElapsedMilliseconds > 100) Log.Info($"历史面板呼出耗时 {started.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>显示的卡片正是这个查询在当前历史版本下的结果（加载更多的页也算在内）。</summary>
+    private bool IsRendered(HistoryQuery query) =>
+        _renderedQuery is { } rendered && _renderedVersion == _history.Version
+        && _renderedCollectingGroupId == _history.CollectingGroupId
+        && rendered.Text == query.Text && rendered.Filter == query.Filter
+        && rendered.FavoritesOnly == query.FavoritesOnly && rendered.ExcludingFolderMembers == query.ExcludingFolderMembers;
+
+    /// <summary>复用已显示的卡片：只刷新相对时间、回到第一张，晾衣架重新播放入场摆动。</summary>
+    private void ReuseRenderedCards()
+    {
+        var now = DateTimeOffset.Now;
+        foreach (var item in _items) item.RefreshTime(now);
+        if (_clothesline && now < _introUntil) foreach (var slot in _slots) slot.PlayIntro();
+        Select(0, animate: false);
+        _scroller.ChangeView(0, null, null, disableAnimation: true);
+    }
+
+    /// <summary>滑出后隐藏。</summary>
+    public void Hide()
+    {
+        if (!AppWindow.IsVisible || _hiding) return;
+        CloseActiveMenus();
+        _pendingReload = false;
+        _pendingKeepSelection = false;
+        _folderGrid?.ClosePopup(refocusParent: false);
+        CloseGroupEditor(refocus: false);
+        ExitMultiSelect(refreshCards: false);
+        _hiding = true;
+        _slide.Run(new PointInt32(_frame.X, _frame.Y), HiddenPosition, SlideOut, () =>
+        {
+            _hiding = false;
+            _trackingTarget = false;
+            AppWindow.Hide();
+        });
+    }
+
+    /// <summary>粘贴前立刻隐藏，不等动画，让焦点尽快回到目标窗口。</summary>
+    private void HideNow()
+    {
+        CloseActiveMenus();
+        _pendingReload = false;
+        _pendingKeepSelection = false;
+        _folderGrid?.ClosePopup(refocusParent: false);
+        CloseGroupEditor(refocus: false);
+        ExitMultiSelect(refreshCards: false);
+        _slide.Stop();
+        _hiding = false;
+        _trackingTarget = false;
+        AppWindow.Hide();
+    }
+
+    private PointInt32 HiddenPosition => new(_frame.X, _settings.Current.HistoryPanelPlacement == HistoryPanelPlacement.Top
+        ? _frame.Y - _frame.Height : _frame.Y + _frame.Height);
+
+    /// <summary>
+    /// 贴在鼠标所在显示器工作区的底边，宽度铺满（按缩放换算）。卡片栏的高度刚好放下顶栏和一排正方形卡片；
+    /// 晾衣架取工作区高度的 30%（280–340）。
+    /// </summary>
+    private void PlaceOnCursorDisplay()
+    {
+        var (x, y) = WindowHelper.CursorPosition();
+        var area = DisplayArea.GetFromPoint(new PointInt32(x, y), DisplayAreaFallback.Nearest).WorkArea;
+        // 先移动到目标显示器，才能读到那块屏幕的缩放比例。
+        AppWindow.Move(new PointInt32(area.X, area.Y));
+        var scale = _scale = Math.Max(0.5, WindowHelper.ScaleFor(Hwnd));
+        var height = (int)((_clothesline
+            ? ClotheslineLayout.PanelHeight(area.Height / scale)
+            : HeaderHeight + 1 + HistoryCard.Size + 2 * CardStripPadding) * scale);
+        // 系统边框会占掉一部分客户区，按实际客户区补足高度，否则卡片底边会被裁掉。
+        AppWindow.Resize(new SizeInt32(area.Width, height));
+        height += AppWindow.Size.Height - AppWindow.ClientSize.Height;
+        _frame = new RectInt32(area.X, _settings.Current.HistoryPanelPlacement == HistoryPanelPlacement.Top
+            ? area.Y : area.Y + area.Height - height, area.Width, height);
+        AppWindow.MoveAndResize(_frame);
+        UpdateHitRegion();
+    }
+
+    /// <summary>卡片栏聚焦搜索框；晾衣架的工具条收着，聚焦卡片区，方向键和回车照样可用。</summary>
+    private void FocusInput()
+    {
+        if (_clothesline) _scroller.Focus(FocusState.Programmatic);
+        else _search.Focus(FocusState.Programmatic);
+    }
+
+    // ───────────── 界面 ─────────────
+
+    /// <summary>按当前配色重建整个面板。只在创建和切换主题时调用，搜索词和筛选会保留。</summary>
+    private void BuildChrome()
+    {
+        var text = _root.Children.Count > 0 ? _search.Text : ""; // 第一次构建时还没有搜索框
+        CloseActiveMenus();
+        ClearCardCache();
+        _root.Children.Clear();
+        _root.RowDefinitions.Clear();
+        _root.RequestedTheme = _palette.ElementTheme;
+        ApplySystemControlTheme(_root, _palette);
+        if (_clothesline)
+        {
+            BuildClotheslineChrome();
+        }
+        else
+        {
+            BuildCardsChrome();
+        }
+
+        _search.Text = text;
+        _filterPills[_filterIndex].SetSelected(true);
+        _searchFocused = false;
+        _items.Clear();
+        _loadedRecordCount = 0;
+        _slots.Clear();
+        _empty = null;
+        _banner = null;
+        _deleteDialog = null; // 重建时已从界面移除
+        _groupEditor = null;
+    }
+
+    private void BuildCardsChrome()
+    {
+        ApplyWindowBackdrop(this, _root, _palette, useElevatedRoot: false, manageWindowCorners: true);
+        _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(HeaderHeight) });
+        _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
+        _root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var header = BuildHeader();
+        var divider = new Border { Background = Palette.Brush(_palette.Border) };
+        Grid.SetRow(divider, 1);
+        _body = BuildBody();
+        Grid.SetRow(_body, 2);
+        _root.Children.Add(header);
+        _root.Children.Add(divider);
+        _root.Children.Add(_body);
+    }
+
+    private Grid BuildHeader()
+    {
+        var host = new Grid
+        {
+            Background = Palette.Brush(_palette.BgElevated),
+            Padding = new Thickness(18, 0, 18, 0),
+        };
+        _standardHeader = new Grid { ColumnSpacing = 8 };
+        foreach (var width in new[]
+        {
+            GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star),
+            GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto
+        })
+        {
+            _standardHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
+        }
+
+        var refresh = IconButton(_palette, Icons.Refresh, L("回到最新记录", "Back to Latest"), ResetToLatest);
+        _searchPill = BuildSearch(180);
+        var filters = BuildFilters(4);
+        _collectingHost = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+        var (countChip, count) = StatusChip(_palette, Icons.History);
+        _count = count;
+        _folderToolbarButton = IconButton(_palette, Icons.Folder, L("收藏到收藏夹（Ctrl+G 新建收藏夹）", "Add to Folder (Ctrl+G for New Folder)"), () => ShowToolbarFolderMenu(_folderToolbarButton));
+        AutomationProperties.SetName(_folderToolbarButton, L("收藏到收藏夹", "Add to Folder"));
+        _multiSelectToolbarButton = IconButton(_palette, Icons.MultiSelect, L("多选（Ctrl 或 Shift 点击卡片也可以）", "Multi-Select (or Ctrl/Shift-click cards)"), EnterMultiSelect);
+        AutomationProperties.SetName(_multiSelectToolbarButton, L("多选", "Multi-Select"));
+        var delete = IconButton(_palette, Icons.Delete, L("删除当前分类的记录", "Delete Items in Current Filter"), ShowDeleteConfirmation);
+        var settings = IconButton(_palette, Icons.Settings, L("打开设置", "Open Settings"), OpenSettings);
+        var close = IconButton(_palette, Icons.Close, L("关闭复制面板（Esc）", "Close History Panel (Esc)"), Hide);
+
+        var column = 0;
+        foreach (var element in new FrameworkElement[] { refresh, _searchPill, filters })
+        {
+            element.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(element, column++);
+            _standardHeader.Children.Add(element);
+        }
+        column = 4;
+        foreach (var element in new FrameworkElement[] { _collectingHost, countChip, _folderToolbarButton, _multiSelectToolbarButton, delete, settings, close })
+        {
+            element.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(element, column++);
+            _standardHeader.Children.Add(element);
+        }
+
+        _multiSelectHeader = BuildMultiSelectHeader(compact: false);
+        _multiSelectHeader.Visibility = Visibility.Collapsed;
+        host.Children.Add(_standardHeader);
+        host.Children.Add(_multiSelectHeader);
+        return host;
+    }
+
+    /// <summary>筛选胶囊：全部 / 文本 / 链接 / 图片 / 收藏 / 文件，前面是彩色圆点。</summary>
+    private StackPanel BuildFilters(double spacing)
+    {
+        var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center };
+        _filterPills.Clear();
+        // 与 Filters 一一对应：全部 / 文本 / 链接 / 图片 / 收藏 / 文件。
+        var tints = new[] { _palette.Accent, _palette.KindText, _palette.KindLink, _palette.KindImage, _palette.Warning, _palette.AccentSecondary };
+        for (var i = 0; i < Filters.Length; i++)
+        {
+            var index = i;
+            var pill = new FilterPill(_palette, Filters[i].Title, tints[i], () => SelectFilter(index, reload: true));
+            ToolTipService.SetToolTip(pill.Element, L($"{Filters[i].Title}（Ctrl+{i + 1}）", $"{Filters[i].Title} (Ctrl+{i + 1})"));
+            _filterPills.Add(pill);
+            filters.Children.Add(pill.Element);
+        }
+        return filters;
+    }
+
+    /// <summary>历史面板浮在最上层，先收起再打开设置窗口，避免挡住设置（与 mac 版一致）。</summary>
+    private void OpenSettings()
+    {
+        Hide();
+        SettingsRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>高 32 的胶囊搜索框：放大镜 + 无边框输入框，聚焦时描边变成强调色。</summary>
+    private Border BuildSearch(double width)
+    {
+        var transparent = Palette.Brush(Color.FromArgb(0, 0, 0, 0));
+        _search = new TextBox
+        {
+            PlaceholderText = L("搜索全部复制记录", "Search clipboard history"),
+            FontSize = 13,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0, 4, 0, 4),
+            MinHeight = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            SelectionHighlightColor = Palette.Brush(_palette.Accent),
+        };
+        // 轻量样式：去掉 WinUI 输入框自带的背景、边框和聚焦下划线，由外层胶囊负责外观。
+        foreach (var state in new[] { "", "PointerOver", "Focused", "Disabled" })
+        {
+            _search.Resources["TextControlBackground" + state] = transparent;
+            _search.Resources["TextControlBorderBrush" + state] = transparent;
+            _search.Resources["TextControlForeground" + state] = Palette.Brush(_palette.TextPrimary);
+            _search.Resources["TextControlPlaceholderForeground" + state] = Palette.Brush(_palette.TextMuted);
+        }
+        _search.Resources["TextControlButtonForeground"] = Palette.Brush(_palette.TextMuted);
+        _search.TextChanged += (_, _) => _searchDelay.Restart();
+
+        var icon = Glyph(Icons.Search, 10, _palette.TextMuted);
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        var content = new Grid { ColumnSpacing = 8 };
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(_search, 1);
+        content.Children.Add(icon);
+        content.Children.Add(_search);
+
+        var pill = new Border
+        {
+            Width = width,
+            Height = 32,
+            Padding = new Thickness(12, 0, 4, 0),
+            CornerRadius = new CornerRadius(_palette.PillCorner),
+            Background = Palette.Brush(_palette.BgHighlight),
+            BorderBrush = Palette.Brush(_palette.Border),
+            BorderThickness = new Thickness(1),
+            Child = content,
+        };
+        _search.GotFocus += (_, _) =>
+        {
+            _searchFocused = true;
+            pill.BorderBrush = Palette.Brush(_palette.Accent, 0.75);
+            icon.Foreground = Palette.Brush(_palette.Accent);
+        };
+        _search.LostFocus += (_, _) =>
+        {
+            _searchFocused = false;
+            pill.BorderBrush = Palette.Brush(_palette.Border);
+            icon.Foreground = Palette.Brush(_palette.TextMuted);
+            ScheduleToolbarCollapse();
+        };
+        pill.Tapped += (_, _) => _search.Focus(FocusState.Pointer);
+        return pill;
+    }
+
+    private Grid BuildBody()
+    {
+        _list = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Padding = new Thickness(20, CardStripPadding, 20, CardStripPadding) };
+        _scroller = new ScrollViewer
+        {
+            Content = _list,
+            HorizontalScrollMode = ScrollMode.Enabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            VerticalScrollMode = ScrollMode.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        _scroller.ViewChanged += (_, _) => LoadMoreIfNeeded();
+        ScrollHorizontallyWithWheel(_scroller);
+        var body = new Grid();
+        body.Children.Add(_scroller);
+        return body;
+    }
+
+    /// <summary>竖向滚轮也用来横向翻卡片。</summary>
+    private static void ScrollHorizontallyWithWheel(ScrollViewer scroller)
+    {
+        scroller.PointerWheelChanged += (_, e) =>
+        {
+            var delta = e.GetCurrentPoint(scroller).Properties.MouseWheelDelta;
+            scroller.ChangeView(scroller.HorizontalOffset - delta, null, null, disableAnimation: false);
+            e.Handled = true;
+        };
+    }
+
+    /// <summary>当前筛选没有记录时的提示卡片，样式与普通卡片一致。</summary>
+    private Border BuildEmptyState(bool searching)
+    {
+        var badge = new Border
+        {
+            Width = 44,
+            Height = 44,
+            CornerRadius = new CornerRadius(_palette.CardCorner),
+            Background = Palette.Brush(_palette.SelectedFill),
+            BorderBrush = Palette.Brush(_palette.Accent, 0.28),
+            BorderThickness = new Thickness(0.8),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = Glyph(searching ? Icons.Search : Icons.History, 20, _palette.Accent),
+        };
+        var titleText = searching
+            ? L("没有匹配记录", "No matching items")
+            : IsFavoritesFilter ? L("还没有收藏", "No starred items yet") : L("当前筛选没有记录", "No items in this filter");
+        var detailText = searching
+            ? L("清空搜索或切换内容类型再试。", "Clear your search or switch filter.")
+            : IsFavoritesFilter
+            ? L("按 Ctrl+D 或在右键菜单收藏；「收藏到」可以放进收藏夹。", "Press Ctrl+D or right-click to star; use Add to Folder to organize.")
+            : _clothesline
+                ? L("复制新的内容后会挂到这里。", "Newly copied items will hang here.")
+                : L("复制新的内容后会显示在这里。", "Newly copied items will appear here.");
+        var title = Label(titleText, 14, _palette.TextPrimary, FontWeights.SemiBold);
+        var detail = Label(detailText, 11, _palette.TextMuted, FontWeights.Medium);
+        var content = new StackPanel { Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        content.Children.Add(badge);
+        content.Children.Add(title);
+        content.Children.Add(detail);
+        return new Border
+        {
+            Width = 360,
+            // 晾衣架里挂在横杆下方卡片的位置。
+            Margin = _clothesline
+                ? new Thickness(ClotheslineLayout.EdgePadding, ClotheslineLayout.ToolbarZoneHeight + ClotheslineLayout.CardTop, 0, 0)
+                : new Thickness(20, 12, 20, 12),
+            VerticalAlignment = _clothesline ? VerticalAlignment.Top : VerticalAlignment.Stretch,
+            Padding = new Thickness(14),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(_palette.CardCorner),
+            Background = Palette.Brush(_palette.BgElevated),
+            BorderBrush = Palette.Brush(_palette.Border),
+            BorderThickness = new Thickness(1),
+            Child = content,
+        };
+    }
+
+    /// <summary>面板底部的提示条，4 秒后自动消失。</summary>
+    private void ShowBanner(string message, string glyph, Color tint)
+    {
+        HideBanner();
+        var badge = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(Math.Min(6, _palette.ControlCorner)),
+            Background = Palette.Brush(tint, 0.14),
+            Child = Glyph(glyph, 11, tint),
+        };
+        var text = Label(message, 12, _palette.TextPrimary, FontWeights.SemiBold);
+        text.VerticalAlignment = VerticalAlignment.Center;
+        var close = new Border { Width = 20, Height = 20, Background = Palette.Brush(Color.FromArgb(0, 0, 0, 0)), Child = Glyph(Icons.Close, 9, _palette.TextMuted) };
+        close.Tapped += (_, e) =>
+        {
+            e.Handled = true;
+            HideBanner();
+        };
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        content.Children.Add(badge);
+        content.Children.Add(text);
+        content.Children.Add(close);
+        _banner = new Border
+        {
+            Height = 34,
+            Padding = new Thickness(8, 0, 8, 0),
+            Margin = new Thickness(0, 0, 0, 12),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            CornerRadius = new CornerRadius(_palette.CardCorner),
+            Background = Palette.Brush(_palette.BgElevated),
+            BorderBrush = Palette.Brush(_palette.Border),
+            BorderThickness = new Thickness(1),
+            Child = content,
+        };
+        _banner.SizeChanged += (_, _) => UpdateHitRegion();
+        _body.Children.Add(_banner);
+        _bannerTimer.Start();
+    }
+
+    private void HideBanner()
+    {
+        _bannerTimer.Stop();
+        if (_banner is null) return;
+        _body.Children.Remove(_banner);
+        _banner = null;
+        UpdateHitRegion();
+    }
+
+    // ───────────── 数据 ─────────────
+
+    private HistoryQuery CurrentQuery(int offset = 0, int limit = PageSize) =>
+        new(_search.Text, Filters[_filterIndex].Filter, FavoritesOnly: IsFavoritesFilter, Offset: offset, Limit: limit,
+            ExcludingFolderMembers: IsFavoritesFilter && string.IsNullOrWhiteSpace(_search.Text));
+
+    private void SelectFilter(int index, bool reload)
+    {
+        _folderGrid?.ClosePopup(refocusParent: false);
+        _filterPills[_filterIndex].SetSelected(false);
+        _filterIndex = (index % Filters.Length + Filters.Length) % Filters.Length;
+        _filterPills[_filterIndex].SetSelected(true);
+        if (reload) Reload();
+    }
+
+    private void ResetToLatest()
+    {
+        _search.Text = "";
+        SelectFilter(0, reload: true);
+    }
+
+    /// <summary>重新查询。搜索在后台线程执行，新的查询会取消上一次。</summary>
+    private async void Reload(bool keepSelection = false)
+    {
+        if (_destroying) return;
+        if (_contextMenuOpen || _toolbarMenuOpen)
+        {
+            _pendingReload = true;
+            _pendingKeepSelection |= keepSelection;
+            return;
+        }
+        _pendingReload = false;
+        _pendingKeepSelection = false;
+        _query?.Cancel();
+        var query = CurrentQuery(limit: keepSelection ? Math.Max(PageSize, _loadedRecordCount) : PageSize);
+        if (!keepSelection && _items.Count > 0 && IsRendered(query))
+        {
+            ReuseRenderedCards();
+            return;
+        }
+        var cancellation = _query = new CancellationTokenSource();
+        var token = cancellation.Token;
+        // 先读版本再查询：查询期间又有变化时，版本对不上，下次还会重新查。
+        var version = _history.Version;
+        try
+        {
+            var data = await Task.Run(() => (
+                Page: _history.Query(query, token),
+                Groups: _history.Groups(),
+                Membership: _history.GroupMembershipIndex()), token);
+            if (_destroying || token.IsCancellationRequested) return;
+            if (_contextMenuOpen || _toolbarMenuOpen)
+            {
+                _pendingReload = true;
+                _pendingKeepSelection |= keepSelection;
+                return;
+            }
+
+            var page = data.Page;
+            _groups.Clear();
+            _groups.AddRange(data.Groups);
+            _groupColorById.Clear();
+            foreach (var g in _groups) _groupColorById[g.Id] = g.Group.ColorIndex;
+            _membership = data.Membership;
+            UpdateCollectingIndicator();
+            _folderGrid?.Reload();
+
+            var previous = keepSelection ? SelectedItem?.Id : null;
+            if (_selected >= 0 && _selected < _items.Count) SetCardSelected(_selected, false);
+            // 筛选刷新不重挂带合成动画的晾衣架节点；原查询重开仍走整排复用。
+            if (_clothesline) ClearCardCache();
+            _items.Clear();
+            _loadedRecordCount = 0;
+            _slots.Clear();
+            _list.Children.Clear();
+            _selected = -1;
+
+            if (IsFavoritesFilter)
+            {
+                AppendGroups(FavoriteFolderPresentation.FilterGroups(_groups, query.Text));
+            }
+            AppendCards(page.Records);
+            TrimCardCache();
+            _renderedQuery = query;
+            _renderedVersion = version;
+            _renderedCollectingGroupId = _history.CollectingGroupId;
+            _hasMore = page.HasMore;
+            _count.Text = IsFavoritesFilter && _groups.Count > 0
+            ? L($"{_groups.Count} 个收藏夹 · {page.TotalCount} 条", $"{_groups.Count} folders · {page.TotalCount} items")
+            : L($"{page.TotalCount} 条", page.TotalCount == 1 ? "1 item" : $"{page.TotalCount} items");
+            if (_collapsedCount is not null) _collapsedCount.Text = _count.Text;
+
+            if (_empty is not null) _body.Children.Remove(_empty);
+            _empty = null;
+            if (_items.Count == 0)
+            {
+                _empty = BuildEmptyState(searching: !string.IsNullOrWhiteSpace(query.Text));
+                _body.Children.Insert(1, _empty);
+            }
+            var index = previous is null ? 0 : _items.FindIndex(c => c.Id == previous);
+            Select(Math.Max(0, index), animate: false);
+            if (!keepSelection) _scroller.ChangeView(0, null, null, disableAnimation: true);
+            UpdateOpenFolderCardIndicator();
+            if (_isMultiSelecting) SyncMultiSelectUI();
+            UpdateToolbarActionStates();
+        }
+        catch (OperationCanceledException)
+        {
+            // 被新的查询取代
+        }
+        catch (Exception error)
+        {
+            Log.Error("查询历史失败", error);
+        }
+        finally
+        {
+            if (ReferenceEquals(_query, cancellation)) _query = null;
+            cancellation.Dispose();
+        }
+    }
+
+    private async void LoadMoreIfNeeded()
+    {
+        if (!_hasMore || _loadingMore || _scroller.HorizontalOffset < _scroller.ScrollableWidth - 2 * HistoryCard.Size) return;
+        _loadingMore = true;
+        try
+        {
+            var query = CurrentQuery(offset: _loadedRecordCount);
+            var page = await Task.Run(() => _history.Query(query));
+            if (_destroying || query != CurrentQuery(offset: _loadedRecordCount)) return;
+            AppendCards(page.Records);
+            _hasMore = page.HasMore;
+            UpdateToolbarActionStates();
+        }
+        catch (Exception error)
+        {
+            Log.Error("加载更多历史失败", error);
+        }
+        finally
+        {
+            _loadingMore = false;
+        }
+    }
+
+    private void AppendGroups(IReadOnlyList<ClipboardGroupSummary> groups)
+    {
+        var now = DateTimeOffset.Now;
+        foreach (var summary in groups)
+        {
+            var card = new GroupCard(summary, _history.ImageFilePath, now, _palette, hanging: _clothesline, scale: _scale);
+            var created = card;
+            card.Element.Tapped += (_, e) =>
+            {
+                e.Handled = true;
+                EndIntro();
+                if (_isMultiSelecting) return;
+                Select(_items.IndexOf(created));
+                if (EnsureFolderGrid().ShouldIgnoreClick(created.Id)) return;
+                OpenFolder(created.Summary, created.Element);
+            };
+            card.Element.DoubleTapped += (_, e) =>
+            {
+                e.Handled = true;
+                if (_isMultiSelecting) return;
+                OpenFolder(created.Summary, created.Element);
+            };
+            card.Element.ContextRequested += (_, args) => ShowCardContextMenu(created.Element, created, args);
+            _items.Add(card);
+            _list.Children.Add(_clothesline ? SlotFor(card, card.Tint).Element : card.Element);
+        }
+    }
+
+    private void AppendCards(IEnumerable<ClipboardRecord> records)
+    {
+        var now = DateTimeOffset.Now;
+        foreach (var record in records)
+        {
+            _loadedRecordCount++;
+            var card = CardFor(record, now);
+            card.SetGroupColors(ColorIndexesFor(record.Id));
+            card.SetCheckState(_isMultiSelecting ? _multiSelectedRecords.ContainsKey(record.Id) : null);
+            _items.Add(card);
+            if (_clothesline)
+            {
+                var slot = SlotFor(card);
+                slot.SetChecked(_isMultiSelecting && _multiSelectedRecords.ContainsKey(record.Id));
+                _list.Children.Add(slot.Element);
+            }
+            else
+            {
+                _list.Children.Add(card.Element);
+            }
+        }
+    }
+
+    /// <summary>同一条记录（内容、收藏、时间都没变）复用已有卡片，只刷新相对时间；否则新建。</summary>
+    private HistoryCard CardFor(ClipboardRecord record, DateTimeOffset now)
+    {
+        if (_cardCache.TryGetValue(record.Id, out var card) && card.Record == record)
+        {
+            card.RefreshTime(now);
+        }
+        else
+        {
+            if (card is not null && _slotCache.Remove(record.Id, out var oldSlot)) oldSlot.Dispose();
+            card = new HistoryCard(record, _history.ImageFilePath(record), now, _palette, hanging: _clothesline, scale: _scale);
+            var created = card;
+            card.Element.Tapped += (_, e) =>
+            {
+                e.Handled = true;
+                EndIntro();
+                HandleRecordCardClick(created, _items.IndexOf(created), IsDown(VirtualKey.Control), IsDown(VirtualKey.Shift));
+            };
+            card.Element.DoubleTapped += async (_, _) =>
+            {
+                if (!_isMultiSelecting) await PasteSelectedAsync();
+            };
+            card.Element.ContextRequested += (_, args) => ShowCardContextMenu(created.Element, created, args);
+            _cardCache[record.Id] = card;
+        }
+        card.LastUsed = ++_cardStamp;
+        return card;
+    }
+
+    /// <summary>缓存超过上限时，丢掉最久没显示的卡片（当前显示的不动）。</summary>
+    private void TrimCardCache()
+    {
+        if (_cardCache.Count <= CardCacheLimit) return;
+        var shown = _items.OfType<HistoryCard>().Select(card => card.Record.Id).ToHashSet();
+        foreach (var (id, _) in _cardCache.OrderBy(pair => pair.Value.LastUsed).ToList())
+        {
+            if (_cardCache.Count <= CardCacheLimit) break;
+            if (shown.Contains(id)) continue;
+            _cardCache.Remove(id);
+            if (_slotCache.Remove(id, out var slot)) slot.Dispose();
+        }
+    }
+
+    /// <summary>重建卡片前先释放旧格子的动画和计时器。</summary>
+    private void ClearCardCache()
+    {
+        CloseActiveMenus();
+        foreach (var slot in _slotCache.Values) slot.Dispose();
+        _cardCache.Clear();
+        _slotCache.Clear();
+        _renderedQuery = null;
+    }
+
+    private void CloseActiveMenus()
+    {
+        _activeContextMenu?.Hide();
+        _activeContextMenu = null;
+        _contextMenuOpen = false;
+        _activeToolbarMenu?.Hide();
+        _activeToolbarMenu = null;
+        _toolbarMenuOpen = false;
+    }
+
+    private void DrainPendingReload()
+    {
+        if (!_pendingReload || _contextMenuOpen || _toolbarMenuOpen || _destroying) return;
+        var keepSelection = _pendingKeepSelection;
+        _pendingReload = false;
+        _pendingKeepSelection = false;
+        DispatcherQueue.TryEnqueue(() => Reload(keepSelection));
+    }
+
+    private void ShowCardContextMenu(FrameworkElement element, IPanelCard card, ContextRequestedEventArgs args)
+    {
+        args.Handled = true;
+        if (_destroying || _isMultiSelecting) return;
+        var index = _items.IndexOf(card);
+        if (index < 0) return;
+        Select(index);
+
+        _activeContextMenu?.Hide();
+        // 晾衣架窗口只有横杆区接收鼠标、也只绘制这一块，菜单要用独立的弹出窗口，才不会被裁掉。
+        var menu = new MenuFlyout { ShouldConstrainToRootBounds = false };
+        if (card is HistoryCard hc)
+        {
+            foreach (var item in ContextMenuItems(hc)) menu.Items.Add(item);
+        }
+        else if (card is GroupCard gc)
+        {
+            var group = gc.Summary.Group;
+            foreach (var item in BuildFolderContextMenuItems(
+                group, _history.CollectingGroupId == group.Id, _palette,
+                () => OpenFolder(gc.Summary, gc.Element),
+                () => BeginEditGroup(group),
+                () => ToggleCollecting(group),
+                () => _ = DeleteGroupAsync(group)))
+            {
+                menu.Items.Add(item);
+            }
+        }
+        menu.Opening += (_, _) =>
+        {
+            _contextMenuOpen = true;
+            _activeContextMenu = menu;
+        };
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activeContextMenu, menu))
+            {
+                _contextMenuOpen = false;
+                _activeContextMenu = null;
+            }
+            ScheduleToolbarCollapse();
+            DrainPendingReload();
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_destroying && AppWindow.IsVisible && !_contextMenuOpen && !_toolbarMenuOpen
+                    && _groupEditor is null && _deleteDialog is null && _folderGrid?.IsOpen != true)
+                {
+                    FocusInput();
+                }
+            });
+        };
+        _contextMenuOpen = true;
+        _activeContextMenu = menu;
+        try
+        {
+            menu.ShowAt(element, args.TryGetPosition(element, out var pos)
+                ? new FlyoutShowOptions { Position = pos }
+                : new FlyoutShowOptions());
+        }
+        catch (Exception error)
+        {
+            Log.Error("打开卡片右键菜单失败", error);
+            if (ReferenceEquals(_activeContextMenu, menu))
+            {
+                _contextMenuOpen = false;
+                _activeContextMenu = null;
+            }
+        }
+    }
+
+    private List<MenuFlyoutItemBase> ContextMenuItems(HistoryCard card)
+    {
+        var record = card.Record;
+        List<MenuFlyoutItemBase> items =
+        [
+            MenuItem(L("粘贴", "Paste"), Icons.Paste, () => PasteSelectedAsync()),
+            MenuItem(L("复制", "Copy"), Icons.Copy, () => CopySelectedAsync()),
+            MenuItem((record.IsFavorite ? L("取消收藏", "Unstar") : L("收藏", "Star")) + Shortcut(_settings.Current.FavoriteHotKey), Icons.Favorite, () => ToggleSelectedFavoriteAsync()),
+            BuildAddToFolderSubMenu(
+                _groups, _membership, [record.Id],
+                (groupId, isMember) => _ = SetMembershipForRecordsAsync([record.Id], groupId, isMember),
+                () => BeginNewGroup([record.Id])),
+        ];
+        if (_membership.TryGetValue(record.Id, out var memberGroups) && memberGroups.Count > 0)
+        {
+            var folders = memberGroups.Select(gid => _groups.FirstOrDefault(g => g.Id == gid)).OfType<ClipboardGroupSummary>().ToList();
+            if (folders.Count == 1)
+            {
+                var target = folders[0];
+                items.Add(MenuItem(L($"打开收藏夹「{target.Group.Name}」", $"Open Folder \"{target.Group.Name}\""), Icons.Grid, () => OpenFolder(target, card.Element)));
+            }
+            else if (folders.Count > 1)
+            {
+                var openSub = new MenuFlyoutSubItem { Text = L("打开收藏夹", "Open Folder"), Icon = new FontIcon { Glyph = Icons.Grid } };
+                foreach (var folder in folders)
+                {
+                    var captured = folder;
+                    openSub.Items.Add(MenuItem(captured.Group.Name, Icons.Folder, () => OpenFolder(captured, card.Element)));
+                }
+                items.Add(openSub);
+            }
+        }
+        items.Add(MenuItem(L("下载", "Download"), Icons.Download, () => DownloadSelectedAsync()));
+        items.Add(MenuItem(L("钉到屏幕", "Pin to Screen") + Shortcut(_settings.Current.PinHotKey), Icons.Pin, PinSelected));
+        if (record.Kind is ClipboardKind.Text or ClipboardKind.Link)
+        {
+            items.Add(MenuItem(L("转为待办", "Convert to Todo"), Icons.Check, () => TodoRequested?.Invoke(this, record)));
+            items.Add(MenuItem(L("生成二维码", "Generate QR Code"), Icons.Link, () => QrRequested?.Invoke(this, record)));
+        }
+        if (record.Kind == ClipboardKind.Image) items.Add(MenuItem(L("加入拼图", "Add to Collage"), Icons.Image, () => CollageRequested?.Invoke(this, record)));
+        if (record.Kind == ClipboardKind.Link && Uri.TryCreate(record.UrlString, UriKind.Absolute, out var link) && link.Scheme is "http" or "https")
+            items.Add(MenuItem(L("打开链接", "Open Link"), Icons.Globe, async () => await Windows.System.Launcher.LaunchUriAsync(link)));
+        items.Add(new MenuFlyoutSeparator());
+        var delete = MenuItem(L("删除", "Delete"), Icons.Delete, () => DeleteSelectedAsync());
+        delete.Foreground = Palette.Brush(_palette.Danger);
+        items.Add(delete);
+        return items;
+    }
+
+    /// <summary>菜单项后面的快捷键提示，例如“（Ctrl+D）”；没设置时不写。</summary>
+    private static string Shortcut(HotKey hotKey) => hotKey.IsAssigned ? L($"（{hotKey}）", $" ({hotKey})") : "";
+
+    private static MenuFlyoutItem MenuItem(string text, string glyph, Action action)
+    {
+        var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } };
+        item.Click += (_, _) => action();
+        return item;
+    }
+
+    private static MenuFlyoutItem MenuItem(string text, string glyph, Func<Task> action)
+    {
+        var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } };
+        item.Click += async (_, _) =>
+        {
+            try { await action(); }
+            catch (Exception error) { Log.Error($"执行菜单操作「{text}」失败", error); }
+        };
+        return item;
+    }
+
+    private void Select(int index, bool animate = true)
+    {
+        if (_items.Count == 0)
+        {
+            _selected = -1;
+            UpdateToolbarActionStates();
+            return;
+        }
+        if (_selected >= 0 && _selected < _items.Count) SetCardSelected(_selected, false);
+        _selected = Math.Clamp(index, 0, _items.Count - 1);
+        SetCardSelected(_selected, true);
+        FrameworkElement element = _clothesline ? _slots[_selected].Element : _items[_selected].Element;
+        element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = animate, HorizontalAlignmentRatio = 0.5 });
+        UpdateToolbarActionStates();
+    }
+
+    private void SetCardSelected(int index, bool selected)
+    {
+        if (_clothesline) _slots[index].SetSelected(selected);
+        else _items[index].SetSelected(selected);
+    }
+
+    // ───────────── 键盘 ─────────────
+
+    private async void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (_deleteDialog is { } dialog)
+        {
+            if (dialog.HandleKey(e.Key)) e.Handled = true;
+            return;
+        }
+        if (_groupEditor is { } editor)
+        {
+            if (editor.HandleKey(e.Key)) e.Handled = true;
+            return;
+        }
+        if (_contextMenuOpen || _toolbarMenuOpen)
+        {
+            if (e.Key == VirtualKey.Escape)
+            {
+                _activeContextMenu?.Hide();
+                _activeToolbarMenu?.Hide();
+                e.Handled = true;
+            }
+            return;
+        }
+        var ctrl = IsDown(VirtualKey.Control);
+        var shift = IsDown(VirtualKey.Shift);
+        var noSelectionInSearch = _search.SelectionLength == 0;
+        // 面板内快捷键按设置里的组合键（mac pin / copy / favorite）；单独的按键在搜索框里打字时不触发。
+        var code = (uint)e.Key;
+        var modifiers = (ctrl ? HotKey.ModControl : 0) | (IsDown(VirtualKey.Menu) ? HotKey.ModAlt : 0) | (shift ? HotKey.ModShift : 0)
+            | (IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows) ? HotKey.ModWin : 0);
+        var typing = modifiers == 0 && _search.FocusState != FocusState.Unfocused;
+        var settings = _settings.Current;
+        if (!typing && settings.FavoriteHotKey.Matches(code, modifiers)) { e.Handled = true; await ToggleSelectedFavoriteAsync(); return; }
+        if (!typing && settings.PinHotKey.Matches(code, modifiers)) { e.Handled = true; PinSelected(); return; }
+        if (!typing && noSelectionInSearch && settings.CopyHotKey.Matches(code, modifiers)) { e.Handled = true; await CopySelectedAsync(); return; }
+        switch (e.Key)
+        {
+            case VirtualKey.Right or VirtualKey.Down:
+                Select(_selected + 1);
+                break;
+            case VirtualKey.Left or VirtualKey.Up:
+                Select(_selected - 1);
+                break;
+            case VirtualKey.Enter:
+                e.Handled = true;
+                if (_isMultiSelecting) return;
+                if (SelectedItem is GroupCard gc) OpenFolder(gc.Summary, gc.Element);
+                else await PasteSelectedAsync();
+                return;
+            case VirtualKey.Space when !typing:
+                if (_isMultiSelecting && SelectedItem is HistoryCard hc)
+                {
+                    ToggleChecked(hc.Record);
+                    SyncMultiSelectUI();
+                    e.Handled = true;
+                }
+                else if (SelectedItem is GroupCard)
+                {
+                    ToggleSelectedFolder();
+                    e.Handled = true;
+                }
+                return;
+            case VirtualKey.Escape:
+                if (_dragging) break;
+                if (_folderGrid?.IsOpen == true) _folderGrid.ClosePopup();
+                else if (_isMultiSelecting) ExitMultiSelect();
+                else if (_search.Text.Length > 0) _search.Text = "";
+                else Hide();
+                break;
+            case VirtualKey.Tab:
+                SelectFilter(_filterIndex + (shift ? -1 : 1), reload: true);
+                break;
+            case VirtualKey.F when ctrl:
+                ExpandToolbar();
+                _search.Focus(FocusState.Keyboard);
+                _search.SelectAll();
+                break;
+            case VirtualKey.G when ctrl:
+                BeginNewGroupFromSelection();
+                break;
+            case >= VirtualKey.Number1 and <= VirtualKey.Number6 when ctrl:
+                SelectFilter(e.Key - VirtualKey.Number1, reload: true);
+                break;
+            case VirtualKey.N when ctrl:
+                if (Selected is { Kind: ClipboardKind.Text or ClipboardKind.Link } todoRecord) TodoRequested?.Invoke(this, todoRecord);
+                break;
+            case VirtualKey.Delete when shift && noSelectionInSearch:
+            case VirtualKey.Back when ctrl && _search.Text.Length == 0:
+                if (_isMultiSelecting) await DeleteMultiSelectionAsync();
+                else await DeleteSelectedAsync();
+                break;
+            default:
+                return;
+        }
+        e.Handled = true;
+    }
+
+    // ───────────── 操作 ─────────────
+
+    private async Task PasteSelectedAsync()
+    {
+        if (Selected is not { } record) return;
+        HideNow();
+        try
+        {
+            if (await _history.PasteAsync(record, PasteTargetWindow) == PasteOutcome.CopiedOnly)
+            {
+                Notice?.Invoke(this, L("已复制到剪贴板，请在目标窗口手动粘贴。", "Copied to clipboard. Paste manually in the target window."));
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Error("粘贴失败", error);
+            Notice?.Invoke(this, L($"粘贴失败：{error.Message}", $"Paste failed: {error.Message}"));
+        }
+    }
+
+    private async Task CopySelectedAsync()
+    {
+        if (Selected is not { } record) return;
+        try
+        {
+            await _history.CopyAsync(record);
+            Hide();
+        }
+        catch (Exception error)
+        {
+            Log.Error("复制失败", error);
+            if (!_destroying) ShowBanner(L($"复制失败：{error.Message}", $"Copy failed: {error.Message}"), Icons.Warning, _palette.Danger);
+        }
+    }
+
+    private async Task DeleteSelectedAsync()
+    {
+        if (Selected is not { } record) return;
+        try
+        {
+            await Task.Run(() => _history.Delete(record));
+            if (_destroying) return;
+            ShowBanner(L("复制记录已删除", "Item deleted"), Icons.Delete, _palette.Danger);
+        }
+        catch (Exception error)
+        {
+            Log.Error("删除记录失败", error);
+            if (!_destroying) ShowBanner(L("删除失败，请检查磁盘空间和文件权限。", "Delete failed. Check disk space and permissions."), Icons.Warning, _palette.Danger);
+        }
+    }
+
+    private static bool IsDown(VirtualKey key) =>
+        InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
+}

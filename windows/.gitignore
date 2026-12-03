@@ -1,0 +1,9 @@
+bin/
+obj/
+publish/
+releases/
+media-checks/
+*.user
+.vs/
+# Ed25519 私钥只放在构建机上，永远不进仓库
+*.key

@@ -1,0 +1,17 @@
+.DS_Store
+.build/
+.swiftpm/
+.superpowers/
+.claude/
+PastePlus.xcodeproj/
+dist/
+dist/update-archives/
+Resources/AppIcon.iconset/
+Resources/AppIcon.icns
+xcuserdata/
+DerivedData/
+*.xcuserstate
+
+.env
+.env.*
+!.env.example

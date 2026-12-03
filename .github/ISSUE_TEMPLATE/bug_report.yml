@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a bug in PastePlus (macOS or Windows)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please check existing issues first.
+        For security vulnerabilities, **do not** open a public issue — see `SECURITY.md`.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon)
+        - Windows (x64)
+        - Windows (ARM64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: PastePlus Version
+      description: Found in Settings sidebar (e.g. v0.20.4 (281) or v0.14.1 (23))
+      placeholder: "v0.20.2 (278)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS Version
+      placeholder: "macOS 15.2 / Windows 11 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open history panel / start screenshot...
+        2. Click / press ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic Logs / Screenshots (Optional)
+      description: You can export sanitized diagnostic logs from Settings > Diagnostics (contains no clipboard contents, todos, or screenshots).

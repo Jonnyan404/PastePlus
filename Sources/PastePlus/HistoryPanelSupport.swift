@@ -1,0 +1,249 @@
+import AppKit
+import PastePlusCore
+import SwiftUI
+
+/// 悬浮表单的用途，标准卡片栏与晾衣架共用。
+enum HistoryInspectorMode: Hashable {
+    case todo
+    case qrCode
+    /// 新建收藏夹。
+    case newGroup
+    /// 改收藏夹的名称和颜色。
+    case editGroup(UUID)
+
+    var isGroupEditor: Bool {
+        switch self {
+        case .newGroup, .editGroup: true
+        case .todo, .qrCode: false
+        }
+    }
+}
+
+extension HistoryFilter {
+    var title: String {
+        switch self {
+        case .all: L("全部", "All")
+        case .favorites: L("收藏", "Favorites")
+        case .text: L("文本", "Text")
+        case .link: L("链接", "Links")
+        case .image: L("图片", "Images")
+        case .todos: L("待办", "Todos")
+        case .qrCodes: L("二维码", "QR")
+        }
+    }
+
+    /// 右上角删除按钮默认删除的范围。待办、二维码不显示这个按钮。
+    var deleteScope: HistoryDeleteConfirmation.Scope {
+        switch self {
+        case .all, .todos, .qrCodes: .all
+        case .favorites: .favorites
+        case .text, .link, .image: .kind(queryKind)
+        }
+    }
+
+    /// 空列表时的提示。
+    func emptyState(isSearching: Bool) -> (symbol: String, title: String, detail: String) {
+        if isSearching {
+            return (
+                "magnifyingglass",
+                L("没有匹配的\(itemNoun)", "No matching \(itemNoun)"),
+                L("清空搜索或切换筛选再试。", "Clear your search or try another filter.")
+            )
+        }
+        switch self {
+        case .favorites:
+            return ("star", L("还没有收藏", "No favorites yet"), L("点星标或按收藏快捷键收藏；右键「收藏到」可以放进收藏夹。", "Click the star or press the favorite shortcut; right-click \"Add to Collection\" to organize."))
+        case .todos:
+            return ("checklist", L("还没有待办", "No todos yet"), L("选中记录后点「转为待办」，或在待办面板里新建。", "Select an item and click \"Convert to Todo\", or create one in the Todo panel."))
+        case .qrCodes:
+            return ("qrcode", L("还没有二维码", "No QR codes yet"), L("选中文本或链接后点「转为二维码」。", "Select text or a link and click \"Convert to QR Code\"."))
+        case .all, .text, .link, .image:
+            return ("doc.on.clipboard", L("当前筛选没有记录", "No items in this filter"), L("复制新的内容后会显示在这里。", "Items you copy will appear here."))
+        }
+    }
+
+    private var itemNoun: String {
+        switch self {
+        case .todos: L("待办", "todos")
+        case .qrCodes: L("二维码", "QR codes")
+        case .all, .favorites, .text, .link, .image: L("记录", "items")
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .all: PanelDesign.accent
+        case .favorites: PanelDesign.warning
+        case .text: PanelDesign.kindText
+        case .link: PanelDesign.kindLink
+        case .image: PanelDesign.kindImage
+        case .todos: PanelDesign.success
+        case .qrCodes: PanelDesign.qrTint
+        }
+    }
+}
+
+/// 面板内的操作反馈，两种形态共用同一套文案与配色。
+enum HistoryFeedback: Equatable {
+    case todoCreated
+    case qrCodeCreated
+    case qrCodeCreatedAndCopied
+    case recordDeleted
+    case todoDeleted
+    case qrCodeCopied
+    case qrCodeDeleted
+    case historyDeleted(count: Int)
+    case groupCreated(count: Int)
+    case groupCollecting(String)
+    case groupCollectingStopped(String)
+    case groupDeleted(String)
+    case addedToGroup(String, count: Int)
+    case removedFromGroup(String)
+    case favoritedRecords(Int)
+    case unfavoritedRecords(Int)
+    case pinFailed
+    case persistenceFailed
+    /// 目标 App 原生接收了拖放的内容。
+    case dragAcceptedNatively
+    /// 已通过合成 ⌘V 粘贴到目标 App。
+    case dragPastedToTarget
+    /// 找不到可用目标，内容只留在了剪贴板里。
+    case dragCopiedToClipboardOnly
+    /// 拖拽被取消，没有写入剪贴板也没有粘贴。
+    case dragCancelled
+    /// 降级粘贴需要辅助功能权限。
+    case dragNeedsPermission
+
+    var message: String {
+        switch self {
+        case .todoCreated: L("待办已创建", "Todo created")
+        case .qrCodeCreated: L("二维码已生成", "QR code generated")
+        case .qrCodeCreatedAndCopied: L("二维码已生成并复制", "QR code generated and copied")
+        case .recordDeleted: L("复制记录已删除", "History item deleted")
+        case .todoDeleted: L("待办已删除", "Todo deleted")
+        case .qrCodeCopied: L("二维码图片已复制", "QR image copied")
+        case .qrCodeDeleted: L("二维码已删除", "QR code deleted")
+        case .historyDeleted(let count): count > 0 ? L("已删除 \(count) 条记录", "Deleted \(count) items") : L("没有可删除的记录", "No items to delete")
+        case .groupCreated(let count): count > 0 ? L("已新建收藏夹，放入 \(count) 条记录", "Created collection with \(count) items") : L("已新建收藏夹", "Collection created")
+        case .groupCollecting(let name): L("正在收集到「\(name)」，之后复制的内容会自动放进去", "Collecting into \"\(name)\". New copies will be added automatically.")
+        case .groupCollectingStopped(let name): L("已停止收集到「\(name)」", "Stopped collecting into \"\(name)\"")
+        case .groupDeleted(let name): L("已删除收藏夹「\(name)」，里面的记录仍是收藏", "Deleted collection \"\(name)\". Its items remain favorited.")
+        case .addedToGroup(let name, let count): count > 1 ? L("已把 \(count) 条记录收藏到「\(name)」", "Added \(count) items to \"\(name)\"") : L("已收藏到「\(name)」", "Added to \"\(name)\"")
+        case .removedFromGroup(let name): L("已移出「\(name)」", "Removed from \"\(name)\"")
+        case .favoritedRecords(let count): L("已收藏 \(count) 条记录", "Favorited \(count) items")
+        case .unfavoritedRecords(let count): L("已取消收藏 \(count) 条记录", "Unfavorited \(count) items")
+        case .pinFailed: L("无法贴图，请选择有效的记录", "Cannot pin; select a valid item")
+        case .persistenceFailed: L("数据库保存失败，操作已回滚", "Failed to save database; changes reverted")
+        case .dragAcceptedNatively: L("已拖放到目标应用", "Dropped into target app")
+        case .dragPastedToTarget: L("已粘贴到目标应用", "Pasted into target app")
+        case .dragCopiedToClipboardOnly: L("已复制到剪贴板", "Copied to clipboard")
+        case .dragCancelled: L("已取消拖放", "Drag cancelled")
+        case .dragNeedsPermission: L("需要辅助功能权限才能粘贴到其他应用", "Accessibility permission is required to paste into other apps")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .todoCreated: "checkmark.circle.fill"
+        case .qrCodeCreated, .qrCodeCreatedAndCopied, .qrCodeCopied: "qrcode"
+        case .recordDeleted, .historyDeleted, .todoDeleted, .qrCodeDeleted, .groupDeleted: "trash.fill"
+        case .groupCreated, .addedToGroup, .removedFromGroup: "folder.fill"
+        case .groupCollecting, .groupCollectingStopped: "tray.and.arrow.down.fill"
+        case .favoritedRecords, .unfavoritedRecords: "star.fill"
+        case .pinFailed, .persistenceFailed: "exclamationmark.triangle.fill"
+        case .dragAcceptedNatively, .dragPastedToTarget: "arrow.down.doc.fill"
+        case .dragCopiedToClipboardOnly: "doc.on.clipboard"
+        case .dragCancelled: "xmark.circle"
+        case .dragNeedsPermission: "lock.shield"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .recordDeleted, .historyDeleted, .todoDeleted, .qrCodeDeleted, .pinFailed, .persistenceFailed: PanelDesign.danger
+        case .todoCreated, .qrCodeCreated, .qrCodeCreatedAndCopied, .qrCodeCopied: PanelDesign.success
+        case .groupCreated, .addedToGroup, .groupCollecting: PanelDesign.accent
+        case .removedFromGroup, .groupCollectingStopped, .groupDeleted: PanelDesign.textMuted
+        case .favoritedRecords, .unfavoritedRecords: PanelDesign.warning
+        case .dragAcceptedNatively, .dragPastedToTarget: PanelDesign.accent
+        case .dragCopiedToClipboardOnly, .dragCancelled: PanelDesign.textMuted
+        case .dragNeedsPermission: PanelDesign.warning
+        }
+    }
+}
+
+/// 应用定位和图标读取可能触发系统服务，统一在后台串行处理。
+actor SourceApplicationIconCache {
+    static let shared = SourceApplicationIconCache()
+    /// NSCache 本身线程安全；视图构建时同步查它，命中就不用先显示占位图再换。
+    nonisolated(unsafe) private static let cache = NSCache<NSString, NSImage>()
+
+    /// 只查内存，不读系统服务。
+    nonisolated static func cachedIcon(for bundleIdentifier: String) -> NSImage? {
+        cache.object(forKey: bundleIdentifier as NSString)
+    }
+
+    func icon(for bundleIdentifier: String) -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        let key = bundleIdentifier as NSString
+        let cache = Self.cache
+        if let image = cache.object(forKey: key) {
+            return image
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+            return nil
+        }
+        let image = NSWorkspace.shared.icon(forFile: url.path)
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
+
+/// 记录来源应用徽标，两种形态共用。
+struct SourceApplicationBadge: View {
+    var record: ClipboardRecord
+    @Environment(\.isPanelVisible) private var isPanelVisible
+    /// 异步加载来源图标，绘制时只读取已完成的结果。
+    @State private var icon: NSImage?
+    /// 图标归属用于屏蔽路径切换后尚未取消的旧结果。
+    @State private var loadedBundleIdentifier: String?
+
+    /// 异步结果，或者内存缓存里已有的图标。
+    private var resolvedIcon: NSImage? {
+        guard let bundleIdentifier = record.sourceApplicationBundleIdentifier else { return nil }
+        if loadedBundleIdentifier == bundleIdentifier, let icon { return icon }
+        return SourceApplicationIconCache.cachedIcon(for: bundleIdentifier)
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if isPanelVisible, let icon = resolvedIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 13, height: 13)
+            } else {
+                Image(appSymbol: "app")
+                    .frame(width: 13, height: 13)
+            }
+            Text(record.sourceApplicationName ?? L("未知来源", "Unknown"))
+                .lineLimit(1)
+        }
+        .help(record.sourceApplicationName ?? L("未记录来源应用", "Source app not recorded"))
+        .task(id: isPanelVisible ? record.sourceApplicationBundleIdentifier : nil) {
+            guard !Task.isCancelled else { return }
+            icon = nil
+            loadedBundleIdentifier = nil
+            guard isPanelVisible, let bundleIdentifier = record.sourceApplicationBundleIdentifier else { return }
+            // 内存里已有就不必再走一趟 actor。
+            guard SourceApplicationIconCache.cachedIcon(for: bundleIdentifier) == nil else { return }
+            let image = await SourceApplicationIconCache.shared.icon(for: bundleIdentifier)
+            guard !Task.isCancelled else { return }
+            icon = image
+            loadedBundleIdentifier = bundleIdentifier
+        }
+        .onDisappear {
+            icon = nil
+            loadedBundleIdentifier = nil
+        }
+    }
+}

@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -f "$ROOT_DIR/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$ROOT_DIR/.env"
+  set +a
+fi
+# 默认构建正式包；`--debug-tools` 构建自调试版 PastePlus Debug.app：独立 Bundle ID、
+# 独立数据目录、不接自动更新，带本地控制通道和 pasteplus-cli。两者用不同的构建目录，互不污染。
+# `--adhoc` 用于社区无证书本地自编：使用 ad-hoc 签名（`--sign -`）且不注入官方 Sparkle 更新源。
+# `--self-signed <identity>` 用于开发者用钥匙串自建代码签名证书（或自定义本地证书）签名，
+# 不要求 Apple 证书链、不走在线时间戳、不注入官方 Sparkle 更新源，重编后可保留系统权限授权。
+DEBUG_TOOLS=0
+ADHOC=0
+SELF_SIGNED_IDENTITY=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --debug-tools)
+            DEBUG_TOOLS=1
+            shift
+            ;;
+        --adhoc)
+            ADHOC=1
+            shift
+            ;;
+        --self-signed)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "--self-signed requires a certificate identity name." >&2
+                exit 1
+            fi
+            SELF_SIGNED_IDENTITY="$2"
+            shift 2
+            ;;
+        --self-signed=*)
+            SELF_SIGNED_IDENTITY="${1#--self-signed=}"
+            if [[ -z "$SELF_SIGNED_IDENTITY" ]]; then
+                echo "--self-signed requires a certificate identity name." >&2
+                exit 1
+            fi
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: Scripts/build-app.sh [--debug-tools] [--adhoc | --self-signed <identity>]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "$ADHOC" == 1 && -n "$SELF_SIGNED_IDENTITY" ]]; then
+    echo "Cannot combine --adhoc and --self-signed." >&2
+    exit 1
+fi
+
+PRODUCT_NAME="PastePlus"
+if [[ "$DEBUG_TOOLS" == 1 ]]; then
+    APP_NAME="PastePlus Debug"
+    BUNDLE_IDENTIFIER="local.pasteplus.debug"
+    SCRATCH_DIR="$ROOT_DIR/.build/debug-tools"
+    SWIFT_BUILD_ARGS=(-c release --scratch-path "$SCRATCH_DIR" -Xswiftc -DPASTEPLUS_DEBUG_TOOLS)
+else
+    APP_NAME="PastePlus"
+    BUNDLE_IDENTIFIER="local.pasteplus"
+    SCRATCH_DIR="$ROOT_DIR/.build"
+    SWIFT_BUILD_ARGS=(-c release)
+fi
+VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
+BUILD_NUMBER="$(tr -d '[:space:]' < "$ROOT_DIR/BUILD_NUMBER")"
+DIST_DIR="$ROOT_DIR/dist"
+APP_DIR="$DIST_DIR/$APP_NAME.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
+SOURCE_RESOURCES_DIR="$ROOT_DIR/Resources"
+ENTITLEMENTS="$ROOT_DIR/Config/entitlements.plist"
+UPDATE_FEED_URL="${PASTEPLUS_UPDATE_FEED_URL:-https://akang.store/pasteplus/updates/appcast.xml}"
+UPDATE_PUBLIC_ED_KEY="${PASTEPLUS_UPDATE_PUBLIC_ED_KEY:-aRX+ER1/JJK7/fEFgRdQq1ON2u/pqa2LS/OJ7WXZNTE=}"
+
+# 正式构建的发行证书由维护者在 .env 的 PASTEPLUS_SIGNING_IDENTITY 指定，
+# 未配置或钥匙串里没有时在编译前退出，禁止隐式降级为其他身份；
+# 仅显式传入 `--adhoc` 或 `--self-signed <identity>` 时允许社区本地签名。
+SIGNING_IDENTITY="${PASTEPLUS_SIGNING_IDENTITY:-}"
+if [[ "$ADHOC" == 1 ]]; then
+    :
+elif [[ -n "$SELF_SIGNED_IDENTITY" ]]; then
+    if ! security find-identity -p codesigning | grep -F "\"$SELF_SIGNED_IDENTITY\"" >/dev/null; then
+        echo "Missing local code-signing certificate in Keychain: $SELF_SIGNED_IDENTITY" >&2
+        echo "Create a Code Signing certificate in Keychain Access (Certificate Assistant -> Create a Certificate), or pass --adhoc." >&2
+        exit 1
+    fi
+    if ! security find-identity -v -p codesigning | grep -F "\"$SELF_SIGNED_IDENTITY\"" >/dev/null; then
+        echo "Note: \"$SELF_SIGNED_IDENTITY\" is not marked trusted yet; set Trust -> Code Signing -> Always Trust in Keychain Access so macOS keeps Accessibility/Screen Recording permissions across rebuilds." >&2
+    fi
+else
+    if [[ -z "$SIGNING_IDENTITY" ]]; then
+        echo "PASTEPLUS_SIGNING_IDENTITY is not set (e.g. \"Developer ID Application: Your Name (TEAMID)\" in .env)." >&2
+        echo "Hint: pass --adhoc or --self-signed \"<CertName>\" for a local build without official auto-updates." >&2
+        exit 1
+    fi
+    if ! security find-identity -v -p codesigning | grep -F "\"$SIGNING_IDENTITY\"" >/dev/null; then
+        echo "Missing required signing certificate: $SIGNING_IDENTITY" >&2
+        echo "Hint: pass --adhoc or --self-signed \"<CertName>\" for a local build without official auto-updates." >&2
+        exit 1
+    fi
+fi
+
+cd "$ROOT_DIR"
+swift build "${SWIFT_BUILD_ARGS[@]}" --product "$PRODUCT_NAME"
+BIN_PATH="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)"
+swift "$ROOT_DIR/Scripts/generate-app-icon.swift"
+
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR"
+cp "$BIN_PATH/$PRODUCT_NAME" "$MACOS_DIR/$PRODUCT_NAME"
+# 自调试代码（控制通道、演示数据、自截图）只能出现在调试版：正式包里查到就中止，调试版里查不到也中止。
+DEBUG_TOOLS_MARKERS='LocalControlServer|ControlPlaneRouter|SelfCaptureEngine|DemoSeedBuilder|PASTEPLUS_CONTROL_PLANE'
+# grep -c 读完全部输入，避免 grep -q 提前退出让 strings 收到 SIGPIPE、在 pipefail 下误判。
+DEBUG_TOOLS_HITS="$(strings -a "$MACOS_DIR/$PRODUCT_NAME" | grep -Ec "$DEBUG_TOOLS_MARKERS" || true)"
+if [[ "$DEBUG_TOOLS_HITS" -gt 0 ]]; then
+    if [[ "$DEBUG_TOOLS" != 1 ]]; then
+        echo "Release binary unexpectedly contains self-debug tools; refusing to package." >&2
+        exit 1
+    fi
+elif [[ "$DEBUG_TOOLS" == 1 ]]; then
+    echo "Debug-tools binary is missing the self-debug tools; check the PASTEPLUS_DEBUG_TOOLS build flag." >&2
+    exit 1
+fi
+# 签名前移除 SwiftPM 注入的工具链搜索路径，避免发行包依赖构建机的 Xcode。
+while IFS= read -r toolchain_rpath; do
+    xcrun install_name_tool -delete_rpath "$toolchain_rpath" "$MACOS_DIR/$PRODUCT_NAME"
+done < <(
+    otool -l "$MACOS_DIR/$PRODUCT_NAME" | awk '
+        $1 == "cmd" && $2 == "LC_RPATH" {
+            getline; getline
+            sub(/^[ \t]*path /, "")
+            sub(/ \(offset [0-9]+\)$/, "")
+            if ($0 ~ /\.xctoolchain\//) print
+        }
+    '
+)
+cp "$SOURCE_RESOURCES_DIR/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+SPARKLE_FRAMEWORK="$(find "$SCRATCH_DIR/artifacts/sparkle/Sparkle/Sparkle.xcframework" -type d -name Sparkle.framework -print -quit)"
+if [[ -z "$SPARKLE_FRAMEWORK" || ! -d "$SPARKLE_FRAMEWORK" ]]; then
+    echo "Missing Sparkle.framework; run swift package resolve first." >&2
+    exit 1
+fi
+ditto "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/Sparkle.framework"
+# 只把 AppIcon.swift 映射到的图标打进发行包，避免携带 Lucide 全量资源。
+LUCIDE_SOURCE_DIR="$SCRATCH_DIR/checkouts/lucide-icons-swift/Sources/LucideIcons/icons.xcassets"
+LUCIDE_BUNDLE="$BIN_PATH/LucideIcons_LucideIcons.bundle"
+if [[ ! -d "$LUCIDE_SOURCE_DIR" || ! -f "$LUCIDE_BUNDLE/Contents/Info.plist" ]]; then
+    echo "Missing Lucide source resources: $LUCIDE_SOURCE_DIR" >&2
+    exit 1
+fi
+LUCIDE_SUBSET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pasteplus-lucide.XXXXXX")"
+trap 'rm -rf "$LUCIDE_SUBSET_DIR"' EXIT
+mkdir -p "$LUCIDE_SUBSET_DIR/icons.xcassets" \
+    "$RESOURCES_DIR/LucideIcons_LucideIcons.bundle/Contents/Resources"
+while IFS= read -r icon_name; do
+    icon_source="$LUCIDE_SOURCE_DIR/$icon_name.imageset"
+    if [[ ! -d "$icon_source" ]]; then
+        echo "Missing mapped Lucide icon: $icon_name" >&2
+        exit 1
+    fi
+    cp -R "$icon_source" "$LUCIDE_SUBSET_DIR/icons.xcassets/"
+done < <(
+    sed -n '/static let lucideNames/,/^    ]/p' "$ROOT_DIR/Sources/PastePlus/AppIcon.swift" \
+        | sed -n 's/.*: "\([^"]*\)".*/\1/p' \
+        | sort -u
+)
+xcrun actool "$LUCIDE_SUBSET_DIR/icons.xcassets" \
+    --compile "$RESOURCES_DIR/LucideIcons_LucideIcons.bundle/Contents/Resources" \
+    --platform macosx --minimum-deployment-target 14.0 --target-device mac
+cp "$LUCIDE_BUNDLE/Contents/Info.plist" \
+    "$RESOURCES_DIR/LucideIcons_LucideIcons.bundle/Contents/Info.plist"
+cp "$SCRATCH_DIR/checkouts/lucide-icons-swift/LICENSE" "$RESOURCES_DIR/Lucide-LICENSE"
+if [[ -f "$SOURCE_RESOURCES_DIR/MenuBarIconTemplate.png" ]]; then
+    cp "$SOURCE_RESOURCES_DIR/MenuBarIconTemplate.png" "$RESOURCES_DIR/MenuBarIconTemplate.png"
+fi
+for lproj in "$SOURCE_RESOURCES_DIR"/*.lproj; do
+    if [[ -d "$lproj" ]]; then
+        ditto "$lproj" "$RESOURCES_DIR/$(basename "$lproj")"
+    fi
+done
+
+# 调试版、`--adhoc` 与 `--self-signed` 社区构建不写官方更新源：Sparkle 未配置就不会检查更新，避免把自己“更新”成官方正式版。
+UPDATE_PLIST_KEYS=""
+if [[ "$DEBUG_TOOLS" != 1 && "$ADHOC" != 1 && -z "$SELF_SIGNED_IDENTITY" ]]; then
+    UPDATE_PLIST_KEYS="    <key>SUFeedURL</key>
+    <string>$UPDATE_FEED_URL</string>
+    <key>SUPublicEDKey</key>
+    <string>$UPDATE_PUBLIC_ED_KEY</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>3600</integer>"
+fi
+
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>$PRODUCT_NAME</string>
+    <key>CFBundleIdentifier</key>
+    <string>$BUNDLE_IDENTIFIER</string>
+    <key>CFBundleName</key>
+    <string>$APP_NAME</string>
+    <key>CFBundleDisplayName</key>
+    <string>$APP_NAME</string>
+    <!-- 声明中英双语支持，让系统弹窗、Sparkle 与标准面板随语言切换。 -->
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$BUILD_NUMBER</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>PastePlus needs Screen Recording permission to capture your screen for screenshots, annotations, and screen recording.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>PastePlus needs Microphone permission to record your voice alongside screen recordings.</string>
+$UPDATE_PLIST_KEYS
+</dict>
+</plist>
+PLIST
+
+if [[ "$ADHOC" == 1 ]]; then
+    echo "==> Code signing ad-hoc (community local build, official update feed disabled)"
+    SIGN_ARGS=(--force --deep --sign -)
+    if [[ -f "$ENTITLEMENTS" ]]; then
+        SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+    fi
+    FRAMEWORK_SIGN_ARGS=(--force --deep --sign -)
+    codesign "${FRAMEWORK_SIGN_ARGS[@]}" "$FRAMEWORKS_DIR/Sparkle.framework"
+    codesign "${SIGN_ARGS[@]}" "$APP_DIR"
+    codesign --verify --deep --strict "$APP_DIR"
+elif [[ -n "$SELF_SIGNED_IDENTITY" ]]; then
+    echo "==> Code signing with local/self-signed identity: $SELF_SIGNED_IDENTITY (official update feed disabled)"
+    SIGN_ARGS=(--force --deep --sign "$SELF_SIGNED_IDENTITY" --timestamp=none)
+    if [[ -f "$ENTITLEMENTS" ]]; then
+        SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+    fi
+    FRAMEWORK_SIGN_ARGS=(--force --deep --sign "$SELF_SIGNED_IDENTITY" --timestamp=none)
+    codesign "${FRAMEWORK_SIGN_ARGS[@]}" "$FRAMEWORKS_DIR/Sparkle.framework"
+    codesign "${SIGN_ARGS[@]}" "$APP_DIR"
+    codesign --verify --deep --strict "$APP_DIR"
+    if ! codesign -dvv "$APP_DIR" 2>&1 | grep -Fx "Authority=$SELF_SIGNED_IDENTITY" >/dev/null; then
+        echo "Signed bundle authority did not match expected identity: $SELF_SIGNED_IDENTITY" >&2
+        exit 1
+    fi
+else
+    echo "==> Code signing with identity: $SIGNING_IDENTITY (Hardened Runtime + Timestamp)"
+    SIGN_ARGS=(--force --deep --sign "$SIGNING_IDENTITY" --options runtime --timestamp)
+    if [[ -f "$ENTITLEMENTS" ]]; then
+        SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
+    fi
+    FRAMEWORK_SIGN_ARGS=(--force --deep --sign "$SIGNING_IDENTITY" --options runtime --timestamp)
+    codesign "${FRAMEWORK_SIGN_ARGS[@]}" "$FRAMEWORKS_DIR/Sparkle.framework"
+    codesign "${SIGN_ARGS[@]}" "$APP_DIR"
+    # 验证实际产物的 Apple 证书链及指定身份。
+    codesign --verify --deep --strict \
+        --test-requirement="=anchor apple generic and certificate leaf[subject.CN] = \"$SIGNING_IDENTITY\"" \
+        "$APP_DIR"
+fi
+
+if [[ "$DEBUG_TOOLS" == 1 ]]; then
+    swift build "${SWIFT_BUILD_ARGS[@]}" --product pasteplus-cli
+    cp "$BIN_PATH/pasteplus-cli" "$DIST_DIR/pasteplus-cli"
+    echo "$DIST_DIR/pasteplus-cli"
+fi
+
+echo "$APP_DIR"

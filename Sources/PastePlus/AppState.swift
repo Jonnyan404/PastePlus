@@ -1,0 +1,1345 @@
+import AppKit
+import PastePlusCore
+import Foundation
+
+private enum AppStatePersistenceError: LocalizedError {
+    case saveFailed
+
+    var errorDescription: String? { L("数据库保存失败。", "Failed to save database.") }
+}
+
+private enum ClipboardIngestError: Error {
+    case imageBudgetExceeded
+}
+
+struct ClipboardIngestionFeedback: Equatable, Identifiable {
+    let id = UUID()
+    let message: String
+}
+
+private struct PreparedClipboardIngestion: Sendable {
+    let record: ClipboardRecord
+    /// Set only when this operation created a new managed file.  It is safe to remove on a
+    /// failed database commit; an existing content-addressed file must be retained.
+    let newlyWrittenImagePath: String?
+}
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var records: [ClipboardRecord] = []
+    @Published var todos: [TodoItem] = []
+    @Published var qrCodes: [QRCodeRecord] = []
+    /// 全部收藏夹的摘要，按最近更新倒序。数量不大，常驻内存。
+    @Published private(set) var groups: [ClipboardGroupSummary] = []
+    /// 每条记录在哪些收藏夹里（按收藏夹创建先后），成员卡片的色带据此上色。
+    @Published private(set) var groupMembership: [UUID: [UUID]] = [:]
+    /// 正在收集的收藏夹：之后复制的内容自动加入。只在本次运行内有效。
+    @Published private(set) var collectingGroupID: UUID?
+    @Published var settings = AppSettings()
+    @Published var permissionMessage: String?
+    @Published var launchAtLoginStatus: LaunchAtLoginStatus = .notFound
+    @Published var launchAtLoginMessage: String?
+    @Published var hotKeyMessage: String?
+    @Published private(set) var persistenceLoadState: PersistenceLoadState = .missing
+    @Published var persistenceMessage: String?
+    /// Short-lived clipboard ingestion feedback; persistence health stays in `persistenceMessage`.
+    @Published private(set) var clipboardFeedback: ClipboardIngestionFeedback?
+    @Published private(set) var historyPresentationID = 0
+    @Published private(set) var historyUsage = HistoryUsage()
+    @Published private(set) var historyTotalCount = 0
+    @Published private(set) var historyHasMore = false
+    @Published private(set) var historyRevision: UInt64 = 0
+    /// 已返回的查询条件，供面板在新结果到达后重置选择。
+    @Published private(set) var loadedHistoryQuery = HistoryQuery()
+    #if PASTEPLUS_DEBUG_TOOLS
+    let debugUIControl = DebugUIControl()
+    #endif
+
+    var onSettingsChanged: ((AppSettingsChange, AppSettings) -> Void)?
+    var onHotKeysRequested: ((HotKeyAssignmentSet) -> Bool)?
+
+    private let databasePersistence = DatabasePersistenceCoordinator(
+        databaseURL: AppPaths.databaseURL
+    )
+    let screenshotSnapshotStore = ScreenshotSnapshotStore(
+        directory: AppPaths.screenshotSnapshotsDirectory
+    )
+    private let launchAtLoginManager: LaunchAtLoginManaging
+    private var persistenceWritesAllowed = true
+    private var settingsSaveTask: Task<Void, Never>?
+    private var settingsSaveID = UUID()
+    /// Managed images are immutable content-addressed files. Cache byte sizes so each clipboard
+    /// insertion does not synchronously stat every retained image on MainActor.
+    private var managedImageSizes: [String: Int64] = [:]
+    private var recordInsertDepth = 0
+    private var needsSettingsSaveAfterRecordInsert = false
+    private struct PendingTodoDeletion {
+        let item: TodoItem
+        let index: Int
+        let token: UUID
+    }
+    private struct PendingQRCodeDeletion {
+        let item: QRCodeRecord
+        let index: Int
+        let token: UUID
+    }
+    private var pendingTodoDeletion: PendingTodoDeletion?
+    private var pendingQRCodeDeletion: PendingQRCodeDeletion?
+    private var activeHistoryQuery = HistoryQuery()
+    private var historyNextCursor: HistoryCursor?
+    private var historyQueryGeneration: UInt64 = 0
+    private var historyQueryTask: Task<Void, Never>?
+    private var pendingHistoryQuery: HistoryQuery?
+    private var historyMaintenanceTask: Task<Void, Never>?
+    private var suppressNextBudgetCleanup = false
+    /// 防止同一条记录在保存期间被重复切换。
+    private var pendingFavoriteIDs = Set<UUID>()
+
+    init(launchAtLoginManager: LaunchAtLoginManaging = ServiceManagementLaunchAtLoginManager()) {
+        self.launchAtLoginManager = launchAtLoginManager
+    }
+
+    func load() {
+        let snapshot = databasePersistence.load()
+        persistenceLoadState = snapshot.loadState
+        let isCorruptState: Bool = {
+            if case .corrupt = snapshot.loadState { return true }
+            return false
+        }()
+        persistenceWritesAllowed = !isCorruptState
+        records = Array(snapshot.records.prefix(600))
+        historyUsage = snapshot.usage
+        historyTotalCount = snapshot.usage.recordCount
+        historyHasMore = snapshot.records.count < snapshot.usage.recordCount
+        historyNextCursor = historyHasMore ? snapshot.records.last.map {
+            HistoryCursor(createdAt: $0.createdAt, recordID: $0.id, matchedOffset: snapshot.records.count)
+        } : nil
+        todos = snapshot.todos.sorted { $0.createdAt > $1.createdAt }
+        qrCodes = snapshot.qrCodes.sorted { $0.createdAt > $1.createdAt }
+        settings = snapshot.settings
+        AppLocalization.setPreference(settings.language)
+        PanelThemeController.shared.notifyLanguageChanged()
+        persistResolvedHotKeyConflictsIfNeeded()
+        persistenceMessage = snapshot.backendMessage
+        suppressNextBudgetCleanup = snapshot.didMigrateFromJSON
+        if snapshot.didMigrateFromJSON,
+           let sourceCounts = migrationArchiveCounts(),
+           (try? databasePersistence.verifyCounts(
+               records: sourceCounts.records,
+               todos: sourceCounts.todos,
+               qrCodes: sourceCounts.qrCodes
+           )) != true {
+            persistenceWritesAllowed = false
+            persistenceLoadState = .corrupt(L("SQLite 与 JSON 迁移档案数量不一致。", "SQLite and JSON migration archive counts do not match."))
+            persistenceMessage = L("迁移校验失败：SQLite 与原 JSON 数量不一致，已停止写入。", "Migration verification failed: SQLite counts do not match the original JSON archive. Writes have been paused.")
+        }
+        rebuildManagedImageSizes()
+        DiagnosticLogger.info(
+            .persist,
+            "load state=\(PersistenceLoadStateDiagnostic.label(for: persistenceLoadState)) writesAllowed=\(persistenceWritesAllowed)"
+        )
+        PanelThemeController.shared.apply(settings.theme, surfaceSolidity: settings.themeSurfaceSolidity)
+        PanelBackdropImageStore.shared.updateSettings(settings.panelBackdrop)
+        reconcileScreenshotSnapshots()
+        // SQLite pages do not contain every referenced image; orphan cleanup is therefore only
+        // safe for the JSON fallback, where the complete record set is loaded.
+        scheduleManagedStorageMaintenance(removeOrphans: !databasePersistence.isUsingSQLite)
+        scheduleHistoryMaintenance()
+        Task { await refreshGroups() }
+    }
+
+    @discardableResult
+    func save() -> Bool {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
+        settingsSaveID = UUID()
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次修改未写入磁盘。", "Database is in corruption protection mode; this change was not written to disk.")
+            DiagnosticLogger.error(.persist, "settings save blocked=corrupt")
+            return false
+        }
+        do {
+            try databasePersistence.saveSettings(settings)
+            return true
+        } catch {
+            persistenceMessage = L("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)")
+            DiagnosticLogger.error(.persist, "settings save failed")
+            return false
+        }
+    }
+
+    func flushPendingSave() {
+        if settingsSaveTask != nil {
+            _ = save()
+        }
+    }
+
+    func closePersistence() {
+        historyMaintenanceTask?.cancel()
+        historyMaintenanceTask = nil
+        databasePersistence.forceClose()
+    }
+
+    @discardableResult
+    func insertRecord(_ record: ClipboardRecord) async -> Bool {
+        if settingsSaveTask != nil {
+            needsSettingsSaveAfterRecordInsert = true
+        }
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
+        settingsSaveID = UUID()
+        recordInsertDepth += 1
+        var cleanup = HistoryCleanupPreview()
+        do {
+            cleanup = try await databasePersistence.upsertRecord(
+                record,
+                limits: settings.historyLimits,
+                currentRecords: records,
+                addingToGroup: collectingGroupID
+            )
+        } catch {
+            persistenceMessage = L("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)")
+            finishRecordInsert()
+            return false
+        }
+        await refreshHistoryPage()
+        historyRevision &+= 1
+        if record.imagePath != nil || cleanup.recordCount > 0 {
+            // An upsert can replace a duplicate's image or evict old records.  Remove only
+            // files no longer referenced by the committed database.
+            scheduleManagedStorageOrphanCleanup()
+        }
+        finishRecordInsert()
+        return true
+    }
+
+    func insertClipboardPayload(
+        _ payload: ClipboardPayload,
+        sourceApplicationName: String? = nil,
+        sourceApplicationBundleIdentifier: String? = nil
+    ) async -> Bool {
+        let limits = settings.historyLimits
+        do {
+            let work = Task.detached(priority: .utility) {
+                var writtenPath: String?
+                do {
+                    try Task.checkCancellation()
+                    if case let .image(data, _, _) = payload {
+                        guard Int64(data.count) <= limits.maximumImageBytes else {
+                            throw ClipboardIngestError.imageBudgetExceeded
+                        }
+                    }
+                    var record = try ClipboardRecordFactory.record(from: payload, limits: limits)
+                    record.sourceApplicationName = sourceApplicationName
+                    record.sourceApplicationBundleIdentifier = sourceApplicationBundleIdentifier
+                    if case let .image(data, _, pasteboardData) = payload {
+                        let candidateURL = AppPaths.imagesDirectory.appendingPathComponent(
+                            URL(fileURLWithPath: record.contentHash).lastPathComponent
+                        )
+                        if !FileManager.default.fileExists(atPath: candidateURL.path) {
+                            writtenPath = candidateURL.path
+                        }
+                        let path = try ManagedStorageMaintenance.writeImageData(
+                            data,
+                            fileName: record.contentHash,
+                            directory: AppPaths.imagesDirectory
+                        )
+                        record.imagePath = path
+                        if let pasteboardData {
+                            _ = try ManagedStorageMaintenance.writeImageData(
+                                pasteboardData,
+                                fileName: ClipboardImageStorage.pasteboardURL(for: candidateURL).lastPathComponent,
+                                directory: AppPaths.imagesDirectory
+                            )
+                        }
+                    }
+                    try Task.checkCancellation()
+                    return PreparedClipboardIngestion(
+                        record: record,
+                        newlyWrittenImagePath: writtenPath
+                    )
+                } catch {
+                    if let writtenPath {
+                        try? ClipboardImageStorage.remove(at: URL(fileURLWithPath: writtenPath))
+                    }
+                    throw error
+                }
+            }
+            let prepared = try await withTaskCancellationHandler {
+                try await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            let record = prepared.record
+            if case let .image(data, _, pasteboardData) = payload, let path = record.imagePath {
+                managedImageSizes[URL(fileURLWithPath: path).standardizedFileURL.path] = Int64(data.count) + Int64(pasteboardData?.count ?? 0)
+            }
+            let inserted = await insertRecord(record)
+            if !inserted, let path = prepared.newlyWrittenImagePath {
+                // The SQLite/JSON transaction rolled back.  Check once more before deleting in
+                // case a concurrent duplicate upsert committed the same content meanwhile.
+                let referenced = (try? databasePersistence.isImagePathReferenced(path)) ?? true
+                if !referenced { removeManagedFile(path: path, under: AppPaths.imagesDirectory) }
+            }
+            return inserted
+        } catch is CancellationError {
+            return false
+        } catch ClipboardRecordFactoryError.emptyText {
+            return false
+        } catch ClipboardRecordFactoryError.emptyImage {
+            return false
+        } catch ClipboardRecordFactoryError.textTooLarge {
+            showClipboardFeedback(L("文本超过当前单条文本预算，已跳过。", "Text exceeded the per-item text limit and was skipped."))
+            return false
+        } catch ClipboardRecordFactoryError.imageTooManyPixels(_) {
+            showClipboardFeedback(L("图片超过剪贴板历史的大小或像素预算，已跳过。", "Image exceeded the clipboard history size or pixel limit and was skipped."))
+            return false
+        } catch ClipboardRecordFactoryError.imageTooLarge {
+            showClipboardFeedback(L("图片超过当前单张图片预算，已跳过。", "Image exceeded the per-image size limit and was skipped."))
+            return false
+        } catch ClipboardRecordFactoryError.invalidImage {
+            showClipboardFeedback(L("无法识别剪贴板图片，已跳过。", "Could not recognize the clipboard image and skipped it."))
+            return false
+        } catch ClipboardIngestError.imageBudgetExceeded {
+            showClipboardFeedback(L("图片超过剪贴板历史的大小或像素预算，已跳过。", "Image exceeded the clipboard history size or pixel limit and was skipped."))
+            return false
+        } catch {
+            showClipboardFeedback(L("无法保存剪贴板内容，请检查磁盘空间和文件权限。", "Could not save clipboard content. Check disk space and file permissions."))
+            return false
+        }
+    }
+
+    func dismissClipboardFeedback(id: UUID) {
+        guard clipboardFeedback?.id == id else { return }
+        clipboardFeedback = nil
+    }
+
+    func markRecordUsed(_ record: ClipboardRecord) {
+        guard persistenceWritesAllowed else { return }
+        let date = Date()
+        do {
+            try databasePersistence.updateLastUsed(id: record.id, date: date, currentRecords: records)
+        } catch {
+            persistenceMessage = L("使用记录更新时间保存失败：\(error.localizedDescription)", "Failed to update last-used time: \(error.localizedDescription)")
+            return
+        }
+        if let index = records.firstIndex(where: { $0.id == record.id }) {
+            var updated = records.remove(at: index)
+            updated.createdAt = date
+            updated.lastUsedAt = date
+            records.insert(updated, at: activeHistoryQuery.favoritesOnly ? index : 0)
+        }
+        historyRevision &+= 1
+    }
+
+    func prepareHistoryPresentation() {
+        historyPresentationID &+= 1
+    }
+
+    /// 保存成功后同步历史查询和菜单栏收藏，失败不改变界面状态。
+    @discardableResult
+    func toggleFavorite(_ record: ClipboardRecord) async -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次收藏未写入磁盘。", "Database is in corruption protection mode; this favorite change was not written to disk.")
+            return false
+        }
+        guard pendingFavoriteIDs.insert(record.id).inserted else { return true }
+        defer { pendingFavoriteIDs.remove(record.id) }
+        do {
+            try await databasePersistence.setFavorite(id: record.id, date: record.isFavorite ? nil : Date())
+            historyRevision &+= 1
+            await refreshHistoryPage()
+            return true
+        } catch {
+            persistenceMessage = L("收藏保存失败：\(error.localizedDescription)", "Failed to save favorite: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// 批量收藏或取消收藏，最后统一刷新一次。
+    @discardableResult
+    func setFavorite(_ records: [ClipboardRecord], isFavorite: Bool) async -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次收藏未写入磁盘。", "Database is in corruption protection mode; this favorite change was not written to disk.")
+            return false
+        }
+        let date = Date()
+        var succeeded = true
+        for record in records where record.isFavorite != isFavorite {
+            do {
+                try await databasePersistence.setFavorite(id: record.id, date: isFavorite ? date : nil)
+            } catch {
+                persistenceMessage = L("收藏保存失败：\(error.localizedDescription)", "Failed to save favorite: \(error.localizedDescription)")
+                succeeded = false
+            }
+        }
+        historyRevision &+= 1
+        await refreshHistoryPage()
+        return succeeded
+    }
+
+    /// 批量删除记录，只回收不再被引用的图片。返回删除条数，失败返回 nil。
+    func deleteRecords(_ targets: [ClipboardRecord]) async -> Int? {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次删除未写入磁盘。", "Database is in corruption protection mode; this deletion was not written to disk.")
+            return nil
+        }
+        var removed = 0
+        for record in targets {
+            do {
+                try databasePersistence.deleteRecord(id: record.id, currentRecords: records)
+                removed += 1
+            } catch {
+                persistenceMessage = L("删除失败：\(error.localizedDescription)", "Delete failed: \(error.localizedDescription)")
+                break
+            }
+        }
+        historyRevision &+= 1
+        await refreshHistoryPage()
+        scheduleManagedStorageOrphanCleanup()
+        return removed == 0 && !targets.isEmpty ? nil : removed
+    }
+
+    @discardableResult
+    func deleteRecord(_ record: ClipboardRecord) -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次删除未写入磁盘。", "Database is in corruption protection mode; this deletion was not written to disk.")
+            return false
+        }
+        let shouldRemoveImage = record.imagePath.flatMap { path in
+            (try? databasePersistence.isImagePathReferenced(path, excluding: record.id)).map { !$0 }
+        } ?? false
+        do {
+            try databasePersistence.deleteRecord(id: record.id, currentRecords: records)
+            records.removeAll { $0.id == record.id }
+            historyTotalCount = max(0, historyTotalCount - 1)
+            historyUsage.recordCount = max(0, historyUsage.recordCount - 1)
+            historyRevision &+= 1
+            if shouldRemoveImage, let imagePath = record.imagePath {
+                removeManagedFile(path: imagePath, under: AppPaths.imagesDirectory)
+            }
+            Task { await refreshHistoryPage() }
+        } catch {
+            persistenceMessage = L("删除失败：\(error.localizedDescription)", "Delete failed: \(error.localizedDescription)")
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func createTodo(
+        from record: ClipboardRecord,
+        title: String? = nil,
+        categoryPath: String,
+        externalLink: URL?,
+        dueDate: Date?,
+        priority: TodoPriority
+    ) -> Bool {
+        let todo = TodoFactory.todo(
+            from: record,
+            title: title,
+            categoryPath: categoryPath,
+            externalLink: externalLink,
+            dueDate: dueDate,
+            priority: priority
+        )
+        let previous = todos
+        todos.insert(todo, at: 0)
+        if !persistTodo(todo) {
+            todos = previous
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func createTodo(
+        title: String,
+        detail: String = "",
+        categoryPath: String,
+        externalLinkString: String? = nil,
+        dueDate: Date?,
+        priority: TodoPriority
+    ) -> TodoItem? {
+        guard let todo = TodoFactory.standaloneTodo(
+            title: title,
+            detail: detail,
+            categoryPath: categoryPath,
+            externalLinkString: externalLinkString,
+            dueDate: dueDate,
+            priority: priority
+        ) else {
+            return nil
+        }
+        let previous = todos
+        todos.insert(todo, at: 0)
+        guard persistTodo(todo) else {
+            todos = previous
+            return nil
+        }
+        return todo
+    }
+
+    @discardableResult
+    func updateTodo(
+        _ todo: TodoItem,
+        title: String,
+        detail: String,
+        categoryPath: String,
+        externalLinkString: String?,
+        dueDate: Date?,
+        priority: TodoPriority
+    ) -> Bool {
+        guard let index = todos.firstIndex(where: { $0.id == todo.id }) else {
+            return false
+        }
+        let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedTitle.isEmpty else {
+            return false
+        }
+        let normalizedLink = externalLinkString?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = todos
+        todos[index].title = normalizedTitle
+        todos[index].detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        todos[index].categoryPath = TodoFactory.normalizedCategoryPath(categoryPath)
+        todos[index].externalLinkString = normalizedLink?.isEmpty == false ? normalizedLink : nil
+        todos[index].dueDate = dueDate
+        todos[index].priority = priority
+        guard persistTodo(todos[index]) else {
+            todos = previous
+            return false
+        }
+        return true
+    }
+
+    func updateTodoTitle(_ todo: TodoItem, title: String) {
+        guard let index = todos.firstIndex(where: { $0.id == todo.id }) else {
+            return
+        }
+        let previous = todos
+        guard todos[index].rename(to: title) else {
+            return
+        }
+        if !persistTodo(todos[index]) {
+            todos = previous
+        }
+    }
+
+    func toggleTodo(_ todo: TodoItem) {
+        guard let index = todos.firstIndex(where: { $0.id == todo.id }) else {
+            return
+        }
+        let previous = todos
+        todos[index].isCompleted.toggle()
+        if !persistTodo(todos[index]) {
+            todos = previous
+        }
+    }
+
+    @discardableResult
+    func deleteTodo(_ todo: TodoItem) -> Bool {
+        finalizePendingTodoDeletion()
+        guard let index = todos.firstIndex(where: { $0.id == todo.id }) else { return false }
+        let previous = todos
+        let removedTodo = todos.remove(at: index)
+        if !persistTodoDeletion(id: removedTodo.id) {
+            todos = previous
+            return false
+        }
+        let token = UUID()
+        pendingTodoDeletion = PendingTodoDeletion(item: removedTodo, index: index, token: token)
+        expireTodoDeletion(token: token)
+        return true
+    }
+
+    @discardableResult
+    func undoLastTodoDeletion() -> Bool {
+        guard let pending = pendingTodoDeletion else { return false }
+        pendingTodoDeletion = nil
+        let index = min(max(0, pending.index), todos.count)
+        todos.insert(pending.item, at: index)
+        guard persistTodo(pending.item) else {
+            todos.removeAll { $0.id == pending.item.id }
+            pendingTodoDeletion = pending
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func createQRCode(from record: ClipboardRecord, content: String) throws -> QRCodeRecord {
+        guard QRCodeFactory.defaultContent(from: record) != nil else {
+            throw QRCodeError.emptyContent
+        }
+        let qrCode = try QRCodeFileStore.create(
+            content: content,
+            sourceRecordID: record.id,
+            directory: AppPaths.qrCodesDirectory
+        )
+        let previous = qrCodes
+        qrCodes.insert(qrCode, at: 0)
+        guard persistQRCode(qrCode) else {
+            qrCodes = previous
+            removeManagedFile(path: qrCode.imagePath, under: AppPaths.qrCodesDirectory)
+            throw AppStatePersistenceError.saveFailed
+        }
+        return qrCode
+    }
+
+    @discardableResult
+    func deleteQRCode(_ qrCode: QRCodeRecord) -> Bool {
+        guard let index = qrCodes.firstIndex(where: { $0.id == qrCode.id }) else { return false }
+        let previousPending = pendingQRCodeDeletion
+        let previous = qrCodes
+        qrCodes.remove(at: index)
+        guard persistQRCodeDeletion(id: qrCode.id) else {
+            qrCodes = previous
+            return false
+        }
+        if let previousPending {
+            removeManagedFile(path: previousPending.item.imagePath, under: AppPaths.qrCodesDirectory)
+        }
+        let token = UUID()
+        pendingQRCodeDeletion = PendingQRCodeDeletion(item: qrCode, index: index, token: token)
+        expireQRCodeDeletion(token: token)
+        return true
+    }
+
+    @discardableResult
+    func undoLastQRCodeDeletion() -> Bool {
+        guard let pending = pendingQRCodeDeletion else { return false }
+        pendingQRCodeDeletion = nil
+        let index = min(max(0, pending.index), qrCodes.count)
+        qrCodes.insert(pending.item, at: index)
+        guard persistQRCode(pending.item) else {
+            qrCodes.removeAll { $0.id == pending.item.id }
+            pendingQRCodeDeletion = pending
+            return false
+        }
+        return true
+    }
+
+    func updateSettings(_ update: (inout AppSettings) -> Void) {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次设置未写入磁盘。", "Database is in corruption protection mode; this setting was not written to disk.")
+            return
+        }
+        let previous = settings
+        var next = settings
+        update(&next)
+        guard let validatedLimits = try? next.historyLimits.validated() else {
+            persistenceMessage = L("历史预算参数无效，未应用本次修改。", "Invalid history budget parameters; changes were not applied.")
+            return
+        }
+        next.historyLimits = validatedLimits
+        // Apply theme and language before publishing so SwiftUI bodies read the new state.
+        if previous.theme != next.theme || previous.themeSurfaceSolidity != next.themeSurfaceSolidity {
+            PanelThemeController.shared.apply(next.theme, surfaceSolidity: next.themeSurfaceSolidity)
+        }
+        if previous.language != next.language {
+            AppLocalization.setPreference(next.language)
+            PanelThemeController.shared.notifyLanguageChanged()
+        }
+        if previous.panelBackdrop != next.panelBackdrop {
+            PanelBackdropImageStore.shared.updateSettings(next.panelBackdrop)
+        }
+        settings = next
+        scheduleSettingsSave()
+        onSettingsChanged?(AppSettingsChange(previous: previous, next: settings), settings)
+    }
+
+    func setRememberScreenshotScreen(_ enabled: Bool) {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次设置未写入磁盘。", "Database is in corruption protection mode; this setting was not written to disk.")
+            return
+        }
+        guard settings.rememberScreenshotScreen != enabled else { return }
+        if enabled {
+            updateSettings { $0.rememberScreenshotScreen = true }
+            screenshotSnapshotStore.setWritesEnabled(true)
+            return
+        }
+
+        let previous = settings
+        updateSettings { settings in
+            settings.rememberScreenshotScreen = false
+            settings.recentScreenshotRegions.clearSnapshots()
+        }
+        guard save() else {
+            settings = previous
+            return
+        }
+        screenshotSnapshotStore.disableAndRemoveAll()
+    }
+
+    func previewHistoryLimits(_ limits: ClipboardHistoryLimits) async -> Result<HistoryCleanupPreview, Error> {
+        do {
+            let validated = try limits.validated()
+            return .success(try await databasePersistence.previewCleanup(limits: validated))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    @discardableResult
+    func applyHistoryLimits(_ limits: ClipboardHistoryLimits, expectedRevision: Int64? = nil) async -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次预算未应用。", "Database is in corruption protection mode; history limits were not applied.")
+            return false
+        }
+        do {
+            let validated = try limits.validated()
+            let previous = settings
+            var next = settings
+            next.historyLimits = validated
+            let cleanup = try await databasePersistence.applyHistoryLimits(next, expectedRevision: expectedRevision)
+            settings = next
+            if cleanup.recordCount > 0 { historyRevision &+= 1 }
+            onSettingsChanged?(AppSettingsChange(previous: previous, next: settings), settings)
+            scheduleManagedStorageOrphanCleanup()
+            Task { await refreshHistoryPage() }
+            return true
+        } catch {
+            persistenceMessage = L("历史预算保存失败：\(error.localizedDescription)", "Failed to save history limits: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func persistResolvedHotKeyConflictsIfNeeded() {
+        let loaded = HotKeyAssignmentSet.from(settings: settings)
+        let sanitized = HotKeyAssignmentPolicy.sanitizeLoaded(loaded)
+        guard sanitized.set != loaded else { return }
+        applyAssignmentSet(sanitized.set)
+        let names = sanitized.cleared.map { loaded.settingsTitle(for: $0) }.joined(separator: L("、", ", "))
+        hotKeyMessage = names.isEmpty
+            ? L("部分快捷键冲突，已清空重复项。", "Some shortcuts conflicted; duplicates were cleared.")
+            : L("「\(names)」与截图等快捷键冲突，已清空该项。", "\"\(names)\" conflicted with another shortcut and was cleared.")
+        DiagnosticLogger.warn(
+            .hotkey,
+            "cleared conflicting slots=\(sanitized.cleared.map { loaded.settingsTitle(for: $0) }.joined(separator: ","))"
+        )
+        if persistenceWritesAllowed {
+            _ = save()
+        }
+    }
+
+    private func applyAssignmentSet(_ set: HotKeyAssignmentSet) {
+        settings.historyHotKey = set.history
+        settings.todoHotKey = set.todo
+        settings.collageHotKey = set.collage
+        settings.screenshotHotKey = set.screenshot
+        settings.ocrScreenshotHotKey = set.ocrScreenshot
+        settings.pinHotKey = set.pin
+        settings.copyHotKey = set.copy
+        settings.previousScreenshotRegionHotKey = set.previousScreenshotRegion
+        settings.nextScreenshotRegionHotKey = set.nextScreenshotRegion
+        settings.quickActions = set.quickActions
+        settings.favoriteHotKey = set.favorite
+    }
+
+    /// 快捷键及规则整体应用，注册或保存失败都恢复原配置。
+    @discardableResult
+    func applyHotKeys(_ incoming: HotKeyAssignmentSet) -> Bool {
+        let sanitized = HotKeyAssignmentPolicy.sanitizeLoaded(incoming)
+        guard onHotKeysRequested?(sanitized.set) ?? true else {
+            hotKeyMessage = L("快捷键注册失败，可能被其他应用占用，请换一个组合。", "Failed to register shortcut; it may be in use by another app. Try another combination.")
+            return false
+        }
+        let previousSettings = settings
+        updateSettings { settings in
+            settings.historyHotKey = sanitized.set.history
+            settings.quickActions = sanitized.set.quickActions
+            settings.favoriteHotKey = sanitized.set.favorite
+            settings.todoHotKey = sanitized.set.todo
+            settings.collageHotKey = sanitized.set.collage
+            settings.screenshotHotKey = sanitized.set.screenshot
+            settings.ocrScreenshotHotKey = sanitized.set.ocrScreenshot
+            settings.pinHotKey = sanitized.set.pin
+            settings.copyHotKey = sanitized.set.copy
+            settings.previousScreenshotRegionHotKey = sanitized.set.previousScreenshotRegion
+            settings.nextScreenshotRegionHotKey = sanitized.set.nextScreenshotRegion
+        }
+        guard save() else {
+            settings = previousSettings
+            _ = onHotKeysRequested?(HotKeyAssignmentSet.from(settings: previousSettings))
+            hotKeyMessage = L("快捷键保存失败，已回滚本次修改。", "Failed to save shortcuts; changes were reverted.")
+            DiagnosticLogger.error(.settings, "applyHotKeys rejected=save")
+            return false
+        }
+        if sanitized.cleared.isEmpty {
+            hotKeyMessage = L("快捷键已应用。", "Shortcuts applied.")
+        } else {
+            let names = sanitized.cleared.map { incoming.settingsTitle(for: $0) }.joined(separator: L("、", ", "))
+            hotKeyMessage = L("快捷键已应用。已清空冲突的「\(names)」。", "Shortcuts applied. Cleared conflicting \"\(names)\".")
+        }
+        DiagnosticLogger.info(.settings, "applyHotKeys ok quickActions=\(settings.quickActions.count)")
+        return true
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        launchAtLoginStatus = launchAtLoginManager.status
+        launchAtLoginMessage = nil
+    }
+
+    func setLaunchAtLoginEnabled(_ enabled: Bool) {
+        do {
+            try launchAtLoginManager.setEnabled(enabled)
+            launchAtLoginStatus = launchAtLoginManager.status
+            launchAtLoginMessage = nil
+        } catch {
+            launchAtLoginStatus = launchAtLoginManager.status
+            launchAtLoginMessage = L("开机自启动更新失败：\(error.localizedDescription)", "Failed to update launch at login: \(error.localizedDescription)")
+        }
+    }
+
+    func cleanupExpiredRecords() {
+        guard persistenceWritesAllowed else { return }
+        if suppressNextBudgetCleanup {
+            suppressNextBudgetCleanup = false
+            return
+        }
+        let limits = settings.historyLimits
+        Task { @MainActor [weak self] in
+            guard let self, self.persistenceWritesAllowed else { return }
+            do {
+                let cleanup = try await self.databasePersistence.enforceBudgets(limits: limits)
+                if cleanup.recordCount > 0 { self.historyRevision &+= 1 }
+                self.scheduleManagedStorageOrphanCleanup()
+                await self.refreshHistoryPage()
+            } catch {
+                self.persistenceMessage = L("历史预算清理失败：\(error.localizedDescription)", "Failed to clean up history budget: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func scheduleHistoryMaintenance() {
+        historyMaintenanceTask?.cancel()
+        historyMaintenanceTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 86_400_000_000_000)
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                self.cleanupExpiredRecords()
+            }
+        }
+    }
+
+    private func scheduleSettingsSave() {
+        if recordInsertDepth > 0 {
+            needsSettingsSaveAfterRecordInsert = true
+            return
+        }
+        settingsSaveTask?.cancel()
+        let saveID = UUID()
+        settingsSaveID = saveID
+        settingsSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self,
+                  !Task.isCancelled,
+                  self.settingsSaveID == saveID,
+                  self.persistenceWritesAllowed else { return }
+            do {
+                try self.databasePersistence.saveSettings(self.settings)
+            } catch {
+                guard self.settingsSaveID == saveID else { return }
+                self.persistenceMessage = L("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)")
+            }
+            if self.settingsSaveID == saveID {
+                self.settingsSaveTask = nil
+            }
+        }
+    }
+
+    private func finishRecordInsert() {
+        recordInsertDepth = max(0, recordInsertDepth - 1)
+        if recordInsertDepth == 0, needsSettingsSaveAfterRecordInsert {
+            needsSettingsSaveAfterRecordInsert = false
+            scheduleSettingsSave()
+        }
+    }
+
+    /// 显示采集失败原因，避免源数据保存失败时静默丢失。
+    func showClipboardFeedback(_ message: String) {
+        let feedback = ClipboardIngestionFeedback(message: message)
+        clipboardFeedback = feedback
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard self?.clipboardFeedback?.id == feedback.id else { return }
+            self?.clipboardFeedback = nil
+        }
+    }
+
+    /// Refreshes the bounded history window.  The database performs the filtering and pagination;
+    /// only the visible window is published to SwiftUI.
+    func requestHistoryPage(query: HistoryQuery? = nil) {
+        var requested = query ?? activeHistoryQuery
+        requested.cursor = nil
+        requested.offset = 0
+        guard pendingHistoryQuery != requested else { return }
+
+        historyQueryTask?.cancel()
+        if requested == loadedHistoryQuery {
+            activeHistoryQuery = loadedHistoryQuery
+            pendingHistoryQuery = nil
+            historyQueryTask = nil
+            return
+        }
+        let requestedQuery = requested
+        pendingHistoryQuery = requestedQuery
+        historyQueryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.refreshHistoryPage(query: requestedQuery)
+            guard !Task.isCancelled, self.pendingHistoryQuery == requestedQuery else { return }
+            self.pendingHistoryQuery = nil
+            self.historyQueryTask = nil
+        }
+    }
+
+    func refreshHistoryPage(query: HistoryQuery? = nil) async {
+        var requested = query ?? activeHistoryQuery
+        if query != nil {
+            requested.cursor = nil
+        }
+        var baseQuery = requested
+        baseQuery.cursor = nil
+        baseQuery.offset = 0
+        activeHistoryQuery = baseQuery
+        historyQueryGeneration &+= 1
+        let generation = historyQueryGeneration
+        do {
+            let page = try await databasePersistence.fetchHistoryPage(requested)
+            guard generation == historyQueryGeneration else { return }
+            records = page.records
+            historyTotalCount = page.totalCount
+            historyHasMore = page.hasMore
+            historyNextCursor = page.nextCursor
+            loadedHistoryQuery = baseQuery
+            if let usage = try? await loadHistoryUsage() {
+                historyUsage = usage
+            }
+            // 记录的增删会改变收藏夹的条数和预览，跟着历史一起刷新。
+            await refreshGroups()
+            rebuildManagedImageSizes()
+        } catch is CancellationError {
+            return
+        } catch {
+            persistenceMessage = L("读取历史失败：\(error.localizedDescription)", "Failed to load history: \(error.localizedDescription)")
+        }
+    }
+
+    func loadMoreHistoryPage() async {
+        guard historyHasMore, records.count < 600, let historyNextCursor else { return }
+        let generation = historyQueryGeneration
+        var next = activeHistoryQuery
+        next.offset = 0
+        next.cursor = historyNextCursor
+        do {
+            let page = try await databasePersistence.fetchHistoryPage(next)
+            guard generation == historyQueryGeneration else { return }
+            let existingIDs = Set(records.map(\.id))
+            let additions = page.records.filter { !existingIDs.contains($0.id) }
+            records.append(contentsOf: additions.prefix(max(0, 600 - records.count)))
+            historyHasMore = page.hasMore && records.count < 600
+            self.historyNextCursor = page.nextCursor
+            historyTotalCount = page.totalCount
+            rebuildManagedImageSizes()
+        } catch is CancellationError {
+            return
+        } catch {
+            persistenceMessage = L("读取更多历史失败：\(error.localizedDescription)", "Failed to load more history: \(error.localizedDescription)")
+        }
+    }
+
+    func loadHistoryUsage() async throws -> HistoryUsage {
+        try await databasePersistence.fetchUsage()
+    }
+
+    func recentHistoryRecords(kind: HistoryQuery.Kind, limit: Int) async -> [ClipboardRecord] {
+        (try? await databasePersistence.fetchRecentRecords(kind: kind, limit: limit)) ?? []
+    }
+
+    /// 快速操作直接查询完整数据库中的指定位置。
+    func quickActionRecord(_ binding: QuickActionBinding) async throws -> ClipboardRecord? {
+        try await databasePersistence.fetchHistoryPage(binding.historyQuery).records.first
+    }
+
+    /// 收藏列表和全局直贴从完整数据库查询，不依赖当前历史筛选。
+    func favoriteHistoryPage(limit: Int = 40, cursor: HistoryCursor? = nil) async throws -> HistoryPage {
+        try await databasePersistence.fetchHistoryPage(
+            HistoryQuery(favoritesOnly: true, limit: limit, cursor: cursor)
+        )
+    }
+
+    /// 紧凑面板按分类、关键词和游标分页读取完整数据库，不影响历史面板当前的结果窗口。
+    func historyPage(_ query: HistoryQuery) async throws -> HistoryPage {
+        try await databasePersistence.fetchHistoryPage(query)
+    }
+
+    func favoriteRecordCount() async -> Int {
+        (try? await databasePersistence.fetchHistoryPage(HistoryQuery(favoritesOnly: true, limit: 1)).totalCount) ?? 0
+    }
+
+    /// 清空剪贴板历史；待办和二维码不受影响。返回删除条数，失败时返回 nil。
+    func clearHistory(includingFavorites: Bool) async -> Int? {
+        await deleteHistory(.all(includingFavorites: includingFavorites))
+    }
+
+    /// 按分类批量删除历史；待办和二维码不受影响。返回删除条数，失败时返回 nil。
+    func deleteHistory(_ deletion: HistoryDeletion) async -> Int? {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次删除未写入磁盘。", "Database is in corruption protection mode; this deletion was not written to disk.")
+            return nil
+        }
+        do {
+            let removed = try await databasePersistence.deleteRecords(deletion)
+            historyRevision &+= 1
+            await refreshHistoryPage()
+            scheduleManagedStorageOrphanCleanup()
+            DiagnosticLogger.info(
+                .persist,
+                "history deleted count=\(removed) kind=\(deletion.kind.rawValue) favoritesOnly=\(deletion.favoritesOnly) favorites=\(deletion.includingFavorites)"
+            )
+            return removed
+        } catch {
+            persistenceMessage = L("删除历史失败：\(error.localizedDescription)", "Failed to delete history: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// 批量删除前统计将删除的条数；读取失败时返回 nil。
+    func historyDeletionCount(_ deletion: HistoryDeletion) async -> Int? {
+        try? await databasePersistence.deletionCount(deletion)
+    }
+
+    // MARK: - Groups
+
+    func refreshGroups() async {
+        do {
+            let snapshot = try await databasePersistence.fetchGroups()
+            // 没变就不发布：每次刷新历史都会顺带刷新收藏夹，发布会让面板整体重算一遍。
+            if groups != snapshot.groups { groups = snapshot.groups }
+            if groupMembership != snapshot.membership { groupMembership = snapshot.membership }
+            if let collectingGroupID, !groups.contains(where: { $0.id == collectingGroupID }) {
+                self.collectingGroupID = nil
+            }
+        } catch {
+            persistenceMessage = L("读取收藏夹失败：\(error.localizedDescription)", "Failed to load collections: \(error.localizedDescription)")
+        }
+    }
+
+    func group(id: UUID) -> ClipboardGroup? {
+        groups.first(where: { $0.id == id })?.group
+    }
+
+    /// 记录所在收藏夹的颜色序号，按收藏夹创建先后排列。
+    func groupColorIndexes(for recordID: UUID) -> [Int] {
+        guard let groupIDs = groupMembership[recordID] else { return [] }
+        return groupIDs.compactMap { id in group(id: id)?.colorIndex }
+    }
+
+    /// 最近更新的几个收藏夹，「收藏到」菜单列出它们。
+    func recentGroups(limit: Int = 5) -> [ClipboardGroup] {
+        groups.prefix(limit).map(\.group)
+    }
+
+    var nextGroupColorIndex: Int {
+        ClipboardGroupPalette.nextColorIndex(after: groups.map(\.group))
+    }
+
+    func groupMembers(groupID: UUID, limit: Int = 200) async -> [ClipboardRecord] {
+        (try? await databasePersistence.fetchGroupMembers(groupID: groupID, limit: limit)) ?? []
+    }
+
+    /// 新建收藏夹并放入第一批记录（同时收藏它们），失败返回 nil。
+    @discardableResult
+    func createGroup(name: String, colorIndex: Int, recordIDs: [UUID], startCollecting: Bool) async -> ClipboardGroup? {
+        guard ensureGroupWritesAllowed() else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = ClipboardGroup(name: trimmed.isEmpty ? L("新收藏夹", "New Collection") : trimmed, colorIndex: colorIndex)
+        do {
+            try await databasePersistence.createGroup(group, recordIDs: recordIDs)
+            if startCollecting { collectingGroupID = group.id }
+            await groupsDidChange()
+            return group
+        } catch {
+            persistenceMessage = L("收藏夹保存失败：\(error.localizedDescription)", "Failed to save collection: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    func updateGroup(_ id: UUID, name: String? = nil, colorIndex: Int? = nil) async -> Bool {
+        await performGroupWrite { try await $0.updateGroup(id: id, name: name, colorIndex: colorIndex) }
+    }
+
+    @discardableResult
+    func deleteGroup(_ id: UUID) async -> Bool {
+        if collectingGroupID == id { collectingGroupID = nil }
+        return await performGroupWrite { try await $0.deleteGroup(id: id) }
+    }
+
+    @discardableResult
+    func setGroupMembership(_ recordIDs: [UUID], groupID: UUID, isMember: Bool) async -> Bool {
+        await performGroupWrite {
+            try await $0.setGroupMembership(recordIDs: recordIDs, groupID: groupID, isMember: isMember)
+        }
+    }
+
+    func startCollecting(into groupID: UUID) {
+        collectingGroupID = groupID
+    }
+
+    func stopCollecting() {
+        collectingGroupID = nil
+    }
+
+    private func performGroupWrite(_ write: (DatabasePersistenceCoordinator) async throws -> Void) async -> Bool {
+        guard ensureGroupWritesAllowed() else { return false }
+        do {
+            try await write(databasePersistence)
+            await groupsDidChange()
+            return true
+        } catch {
+            persistenceMessage = L("收藏夹保存失败：\(error.localizedDescription)", "Failed to save collection: \(error.localizedDescription)")
+            await refreshGroups()
+            return false
+        }
+    }
+
+    private func ensureGroupWritesAllowed() -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次收藏夹修改未写入磁盘。", "Database is in corruption protection mode; collection changes were not written to disk.")
+            return false
+        }
+        return true
+    }
+
+    /// 收藏夹变化会改变记录的收藏状态、收藏列表和成员色带，历史和收藏夹一起刷新。
+    private func groupsDidChange() async {
+        historyRevision &+= 1
+        // 刷新历史时会顺带刷新收藏夹；展开的收藏夹据 historyRevision 重新读取成员。
+        await refreshHistoryPage()
+    }
+
+    func historyRecordWindow(
+        kind: HistoryQuery.Kind,
+        pageSize: Int,
+        maximumCount: Int
+    ) async -> [ClipboardRecord] {
+        let boundedPageSize = min(max(1, pageSize), 200)
+        let boundedMaximum = min(max(1, maximumCount), 600)
+        var query = HistoryQuery(kind: kind, limit: boundedPageSize)
+        var result: [ClipboardRecord] = []
+        while result.count < boundedMaximum, !Task.isCancelled {
+            guard let page = try? await databasePersistence.fetchHistoryPage(query) else { break }
+            result.append(contentsOf: page.records.prefix(boundedMaximum - result.count))
+            guard page.hasMore, let cursor = page.nextCursor else { break }
+            query.cursor = cursor
+        }
+        return result
+    }
+
+    private func expireTodoDeletion(token: UUID) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, self.pendingTodoDeletion?.token == token else { return }
+            self.pendingTodoDeletion = nil
+        }
+    }
+
+    private func expireQRCodeDeletion(token: UUID) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, let pending = self.pendingQRCodeDeletion,
+                  pending.token == token else { return }
+            self.pendingQRCodeDeletion = nil
+            self.removeManagedFile(path: pending.item.imagePath, under: AppPaths.qrCodesDirectory)
+        }
+    }
+
+    private func finalizePendingTodoDeletion() {
+        pendingTodoDeletion = nil
+    }
+
+    private func finalizePendingQRCodeDeletion() {
+        guard let pending = pendingQRCodeDeletion else { return }
+        pendingQRCodeDeletion = nil
+        removeManagedFile(path: pending.item.imagePath, under: AppPaths.qrCodesDirectory)
+    }
+
+    private func persistTodo(_ todo: TodoItem) -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次待办修改未写入磁盘。", "Database is in corruption protection mode; todo changes were not written to disk.")
+            return false
+        }
+        do {
+            try databasePersistence.saveTodo(todo)
+            return true
+        } catch {
+            persistenceMessage = L("待办保存失败：\(error.localizedDescription)", "Failed to save todo: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func persistTodoDeletion(id: UUID) -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次待办删除未写入磁盘。", "Database is in corruption protection mode; todo deletion was not written to disk.")
+            return false
+        }
+        do {
+            try databasePersistence.deleteTodo(id: id)
+            return true
+        } catch {
+            persistenceMessage = L("待办删除失败：\(error.localizedDescription)", "Failed to delete todo: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func persistQRCode(_ qrCode: QRCodeRecord) -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次二维码修改未写入磁盘。", "Database is in corruption protection mode; QR code changes were not written to disk.")
+            return false
+        }
+        do {
+            try databasePersistence.saveQRCode(qrCode)
+            return true
+        } catch {
+            persistenceMessage = L("二维码保存失败：\(error.localizedDescription)", "Failed to save QR code: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func persistQRCodeDeletion(id: UUID) -> Bool {
+        guard persistenceWritesAllowed else {
+            persistenceMessage = L("数据库处于损坏保护状态，本次二维码删除未写入磁盘。", "Database is in corruption protection mode; QR code deletion was not written to disk.")
+            return false
+        }
+        do {
+            try databasePersistence.deleteQRCode(id: id)
+            return true
+        } catch {
+            persistenceMessage = L("二维码删除失败：\(error.localizedDescription)", "Failed to delete QR code: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func managedURL(for path: String, under root: URL) -> URL? {
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedFile = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        let prefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        guard resolvedFile.path.hasPrefix(prefix) else { return nil }
+        return resolvedFile
+    }
+
+    private func removeManagedFile(path: String, under root: URL) {
+        guard let url = managedURL(for: path, under: root) else {
+            persistenceMessage = L("已阻止删除受管目录之外的文件。", "Blocked deletion of a file outside the managed directory.")
+            return
+        }
+        do {
+            if root.standardizedFileURL == AppPaths.imagesDirectory.standardizedFileURL {
+                try ClipboardImageStorage.remove(at: url)
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
+        } catch CocoaError.fileNoSuchFile {
+            // The database commit already succeeded; a missing resource is harmless and will
+            // simply render as unavailable in the corresponding card.
+        } catch {
+            persistenceMessage = L("资源文件清理失败：\(error.localizedDescription)", "Failed to clean up resource file: \(error.localizedDescription)")
+        }
+        if root.standardizedFileURL == AppPaths.imagesDirectory.standardizedFileURL {
+            managedImageSizes.removeValue(forKey: url.standardizedFileURL.path)
+        }
+    }
+
+    private func rebuildManagedImageSizes() {
+        managedImageSizes.removeAll(keepingCapacity: true)
+        for path in Set(records.compactMap(\.imagePath)) {
+            guard let url = managedURL(for: path, under: AppPaths.imagesDirectory) else { continue }
+            _ = managedImageSize(at: url)
+        }
+    }
+
+    private func reconcileScreenshotSnapshots() {
+        guard settings.rememberScreenshotScreen else {
+            let hadSnapshots = !settings.recentScreenshotRegions.snapshotFileNames.isEmpty
+            screenshotSnapshotStore.disableAndRemoveAll()
+            if hadSnapshots {
+                updateSettings { $0.recentScreenshotRegions.clearSnapshots() }
+            }
+            return
+        }
+
+        screenshotSnapshotStore.setWritesEnabled(true)
+        let referenced = Set(settings.recentScreenshotRegions.snapshotFileNames)
+        let invalid = screenshotSnapshotStore.reconcile(referencedFileNames: referenced)
+        guard !invalid.isEmpty else { return }
+        updateSettings { $0.recentScreenshotRegions.removeSnapshots(fileNames: invalid) }
+    }
+
+    private func managedImageSize(at url: URL) -> Int64? {
+        let path = url.standardizedFileURL.path
+        if let cached = managedImageSizes[path] {
+            return cached
+        }
+        let size = ClipboardImageStorage.size(at: url)
+        managedImageSizes[path] = size
+        return size
+    }
+
+    private func scheduleManagedStorageMaintenance(removeOrphans: Bool) {
+        let imagePaths = Set(records.compactMap(\.imagePath).map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+        })
+        let qrCodePaths = Set(qrCodes.map {
+            URL(fileURLWithPath: $0.imagePath).standardizedFileURL.path
+        })
+        Task.detached(priority: .utility) {
+            ManagedStorageMaintenance.run(
+                imagesDirectory: AppPaths.imagesDirectory,
+                qrCodesDirectory: AppPaths.qrCodesDirectory,
+                referencedImagePaths: imagePaths,
+                referencedQRCodePaths: qrCodePaths,
+                removeOrphans: removeOrphans
+            )
+        }
+    }
+
+    private func scheduleManagedStorageOrphanCleanup() {
+        Task.detached(priority: .utility) { [databasePersistence] in
+            guard let references = try? databasePersistence.referencedManagedResourcePaths() else { return }
+            ManagedStorageMaintenance.run(
+                imagesDirectory: AppPaths.imagesDirectory,
+                qrCodesDirectory: AppPaths.qrCodesDirectory,
+                referencedImagePaths: references.images,
+                referencedQRCodePaths: references.qrCodes,
+                removeOrphans: true
+            )
+        }
+    }
+
+    private func migrationArchiveCounts() -> (records: Int, todos: Int, qrCodes: Int)? {
+        let urls = [AppPaths.databaseURL, AppPaths.databaseURL.appendingPathExtension("bak")]
+        let archiveURL = urls.first { url in
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let mode = try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber else {
+                return false
+            }
+            return mode.intValue & 0o222 == 0
+        }
+        guard let archiveURL,
+              let data = try? Data(contentsOf: archiveURL, options: [.mappedIfSafe]) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let database = try? decoder.decode(PersistentDatabase.self, from: data) else { return nil }
+        return (database.records.count, database.todos.count, database.qrCodes.count)
+    }
+
+    var categoryPaths: [String] {
+        Array(Set(todos.map(\.categoryPath))).sorted()
+    }
+}

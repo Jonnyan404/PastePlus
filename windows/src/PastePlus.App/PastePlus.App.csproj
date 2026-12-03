@@ -1,0 +1,78 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    WinUI 3 界面层。界面全部用 C# 代码构建，没有 .xaml 文件：
+    一是这样编译不依赖只能在 Windows 上运行的 XAML 编译器，在 macOS 上也能做编译检查；
+    二是不用反射式数据绑定，兼容 Native AOT。
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>PastePlus.App</RootNamespace>
+    <AssemblyName>PastePlus</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\PastePlus.ico</ApplicationIcon>
+    <!-- 常驻托盘的小工具：不用后台并发 GC（省一份额外的堆和线程），截图后的大块内存尽快归还系统。 -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <!-- 自包含发布必须指定运行时；在 Visual Studio 里切换 x64 / ARM64 平台时自动对应。 -->
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(Platform)' == 'ARM64'">win-arm64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
+    <UseWinUI>true</UseWinUI>
+    <!-- 不打 MSIX 包，安装和更新交给 Velopack；Windows App SDK 运行时随程序一起发布。 -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <!-- 使用自己的 Main：Velopack 要求在程序最开始处理安装/更新钩子。 -->
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <!-- Native AOT 是目标，第一次在 Windows 上验证不通过时，把它改成 false，并打开下面的 ReadyToRun。 -->
+    <PublishAot>true</PublishAot>
+    <!-- 调试符号留在 bin 里供本地排查，不进发布目录和安装包。 -->
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+    <!-- <PublishReadyToRun>true</PublishReadyToRun> -->
+  </PropertyGroup>
+
+  <!-- 在 macOS / Linux 上只做 C# 编译检查：跳过只能在 Windows 上运行的清单合并和资源索引工具。 -->
+  <PropertyGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <AppxGeneratePriEnabled>false</AppxGeneratePriEnabled>
+  </PropertyGroup>
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('Windows'))">
+    <!-- 非自包含模式下 SDK 要求引用运行时包，只用于这里的编译检查，不影响 Windows 上的发布。 -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 只引用 WinUI（会带上 Foundation / InteractiveExperiences / Base）；元包 Microsoft.WindowsAppSDK
+         还会带进 AI、ML、Search、Widgets 等用不到的组件，安装包要多出几十 MB。 -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" />
+    <PackageReference Include="Velopack" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PastePlus.Core\PastePlus.Core.csproj" />
+    <ProjectReference Include="..\PastePlus.Native\PastePlus.Native.csproj" />
+    <ProjectReference Include="..\PastePlus.Updates\PastePlus.Updates.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="Assets\PastePlus.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!--
+    没有 .xaml 文件时，dotnet publish 不会把本项目的资源索引 PastePlus.pri 复制到发布目录；
+    缺了它 WinUI 找不到控件主题资源（themeresources.xaml），发布版一启动就崩溃。
+  -->
+  <Target Name="PublishProjectPri" AfterTargets="ComputeResolvedFilesToPublishList" Condition="Exists('$(ProjectPriFullPath)')">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(ProjectPriFullPath)" RelativePath="$(ProjectPriFileName)" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+  <ItemGroup>
+    <!-- 0–9，越大越积极地压缩大对象堆（整屏截图的像素数组都在那里），代价是 GC 稍慢。 -->
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="PastePlus.Core.Localization.AppLocalization" Static="true" />
+  </ItemGroup>
+</Project>

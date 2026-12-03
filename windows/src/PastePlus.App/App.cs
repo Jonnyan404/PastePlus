@@ -1,0 +1,899 @@
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Markup;
+using Microsoft.UI.Xaml.XamlTypeInfo;
+using Microsoft.UI.Windowing;
+using PastePlus.App.Services;
+using PastePlus.App.Views;
+using PastePlus.Core.Diagnostics;
+using PastePlus.Core.Models;
+using PastePlus.Core.Services;
+using PastePlus.Core.Settings;
+using PastePlus.Core.Records;
+using PastePlus.Core.Storage;
+using PastePlus.Native.Clipboard;
+using PastePlus.Native.Capture;
+using PastePlus.Native.Input;
+using PastePlus.Native.Lifecycle;
+using PastePlus.Native.Processes;
+using PastePlus.Native.Shell;
+using PastePlus.Native.Windowing;
+using PastePlus.Updates;
+using Velopack;
+
+namespace PastePlus.App;
+
+/// <summary>
+/// 应用入口与“组装根”：在这里创建所有服务并把它们连起来，其他类只通过构造函数拿到依赖。
+/// 没有 App.xaml，XAML 编译器不会生成类型元数据，所以由 App 自己把 WinUI 控件的元数据提供给框架，
+/// 否则加载 XamlControlsResources 时 Microsoft.UI.Xaml.dll 会直接崩溃。
+/// </summary>
+public sealed partial class App : Application, IXamlMetadataProvider
+{
+    private const int HistoryHotKeyId = 1;
+    private const int ScreenshotHotKeyId = 2;
+    private const int OcrHotKeyId = 3;
+    private const int CollageHotKeyId = 4;
+    private const int TodoHotKeyId = 5;
+    private readonly List<int> _quickActionIds = [];
+
+    private static class TrayCommand
+    {
+        public const int OpenHistory = 1;
+        public const int TogglePause = 2;
+        public const int Settings = 3;
+        public const int Update = 4;
+        public const int Quit = 5;
+        public const int Screenshot = 6;
+        public const int Collage = 7;
+        public const int Todos = 8;
+        public const int Qr = 9;
+        public const int Changelog = 10;
+    }
+
+    private readonly SingleInstance _instance;
+    private readonly bool _launchedAtLogin;
+    private readonly bool _updated;
+    private DispatcherQueueTimer? _installTimer;
+    private string? _announcedVersion;
+    private readonly List<IDisposable> _disposables = [];
+    private DispatcherQueue _dispatcher = null!;
+    private HistoryStore _store = null!;
+    private SettingsService _settings = null!;
+    private HistoryService _history = null!;
+    private HotKeyManager _hotKeys = null!;
+    private TrayIcon _tray = null!;
+    private Notifier _notifier = null!;
+    private HistoryWindow _historyWindow = null!;
+    private TrayWindow _trayWindow = null!;
+    private PasteTarget _pasteTarget = null!;
+    private SettingsWindow? _settingsWindow;
+    private UpdateService? _updates;
+    private DispatcherQueueTimer? _maintenanceTimer;
+    private ForegroundWatcher _foreground = null!;
+    private DispatcherQueueTimer? _foregroundPoll;
+    private PastePlus.Core.Platform.WindowHandle _lastExternalTarget;
+    private readonly Windows.UI.ViewManagement.UISettings _systemColors = new();
+    private WindowsClipboard _clipboard = null!;
+    private readonly List<ScreenshotWindow> _captureWindows = [];
+    /// <summary>截完隐藏起来复用的遮罩宿主（每块屏幕一个）。</summary>
+    private readonly List<CaptureHost> _captureHosts = [];
+    private readonly List<PinWindow> _pinWindows = [];
+    private bool _startingCapture;
+    private bool _shuttingDown;
+    private AppSettings? _appliedSettings;
+    private CollageWindow? _collageWindow;
+    private readonly List<UtilitiesWindow> _utilities = [];
+    private readonly List<Window> _mediaWindows = [];
+
+    private readonly string? _launchCommand;
+    private UiWatchdog? _watchdog;
+
+    public App(SingleInstance instance, bool launchedAtLogin, bool updated = false, string? launchCommand = null)
+    {
+        _instance = instance;
+        _launchedAtLogin = launchedAtLogin;
+        _updated = updated;
+        _launchCommand = launchCommand;
+        UnhandledException += (_, args) => Log.Error($"未处理的界面异常：{args.Message}", args.Exception);
+    }
+
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    {
+        // 托盘程序：所有窗口都关闭或隐藏时也继续运行，直到用户点“退出”。
+        DispatcherShutdownMode = DispatcherShutdownMode.OnExplicitShutdown;
+        Resources.MergedDictionaries.Add(new XamlControlsResources());
+        try
+        {
+            Start();
+        }
+        catch (Exception error)
+        {
+            Log.Error("启动失败", error);
+            Dialogs.ShowError(L($"PastePlus 启动失败：{error.Message}\n\n日志目录：{Log.Directory}", $"PastePlus failed to start: {error.Message}\n\nLogs folder: {Log.Directory}"));
+            Exit();
+        }
+    }
+
+    private void Start()
+    {
+        var (paths, dataNotice, moveError) = AppPaths.Load();
+        Log.Initialize(paths.Logs);
+        Log.Info($"PastePlus {AppInfo.VersionLabel} 启动，数据位置 {paths.Root}");
+        if (moveError is not null) Log.Error("移动数据位置失败", moveError);
+        _dispatcher = DispatcherQueue.GetForCurrentThread();
+
+        var images = new ImageFileStore(paths.Images);
+        _store = HistoryStore.Open(paths.Database, images);
+        _settings = new SettingsService(_store);
+        PastePlus.Core.Localization.AppLocalization.SetPreference(_settings.Current.Language);
+        // 与 mac 相同：载入时清掉重复的快捷键（截图优先保留），避免两个功能抢同一组合键。
+        var (sanitized, clearedSlots) = HotKeyAssignment.Sanitize(_settings.Current);
+        if (clearedSlots.Count > 0)
+        {
+            Log.Info($"清除重复的快捷键：{string.Join("、", clearedSlots.Select(slot => HotKeyAssignment.Title(_settings.Current, slot)))}");
+            _settings.Update(_ => sanitized);
+        }
+
+        var messageWindow = Track(new MessageWindow());
+        var clipboard = Track(new WindowsClipboard(messageWindow));
+        _clipboard = clipboard;
+        _pasteTarget = new PasteTarget();
+        _history = new HistoryService(_store, images, _settings, clipboard, new ProcessInfo(), _pasteTarget);
+        _history.Start();
+        StartMaintenance();
+
+        // 前台窗口切换由系统通知，不再定时轮询：托盘面板、晾衣架要知道“最近一个外部应用”是谁。
+        _foreground = Track(new ForegroundWatcher());
+        _foreground.Changed += (_, _) => RememberForeground();
+        RememberForeground();
+        if (!_foreground.IsActive)
+        {
+            // 系统通知注册失败时退回轮询（极少见），保证托盘面板仍能粘贴回原来的应用。
+            _foregroundPoll = _dispatcher.CreateTimer();
+            _foregroundPoll.Interval = TimeSpan.FromMilliseconds(250);
+            _foregroundPoll.Tick += (_, _) => RememberForeground();
+            _foregroundPoll.Start();
+        }
+
+        CreateHistoryWindow();
+
+        _hotKeys = Track(new HotKeyManager(messageWindow));
+        _hotKeys.Pressed += async (_, id) =>
+        {
+            try
+            {
+                if (id == HistoryHotKeyId) ToggleHistory();
+                else if (id == ScreenshotHotKeyId) await BeginScreenshotAsync();
+                else if (id == OcrHotKeyId) await BeginScreenshotAsync(ocr: true);
+                else if (id == CollageHotKeyId) OpenCollage();
+                else if (id == TodoHotKeyId) OpenUtilities(qr: false);
+                else if (id >= 100 && id - 100 < _settings.Current.QuickActions.Count)
+                    await RunQuickActionAsync(_settings.Current.QuickActions[id - 100]);
+            }
+            catch (Exception error)
+            {
+                Log.Error("快捷键处理失败", error);
+            }
+        };
+
+        _tray = Track(new TrayIcon(messageWindow, AppInfo.IconPath, "PastePlus"));
+        _notifier = Track(new Notifier(_tray.ShowNotification, ExternalLinks.Open));
+        _trayWindow = new TrayWindow(_history, _settings, _pasteTarget, _store, _clipboard.WriteImageAsync);
+        _trayWindow.SettingsRequested += (_, _) => OpenSettings();
+        _trayWindow.HistoryRequested += (_, _) => _historyWindow.Show();
+        _trayWindow.Notice += (_, message) => _notifier.Show("PastePlus", message);
+        _trayWindow.UtilitiesRequested += (_, qr) => OpenUtilities(qr);
+        _trayWindow.PinRequested += async (_, record) => await PinRecordAsync(record);
+        _trayWindow.CollageRequested += async (_, record) => await AddToCollageAsync(record);
+        _trayWindow.TodoRequested += async (_, record) => await CreateTodoFromRecordAsync(record);
+        _trayWindow.QrRequested += async (_, record) => await CreateQrFromRecordAsync(record);
+        _tray.Clicked += (_, _) => { _historyWindow.HideForQuickAction(); _trayWindow.Toggle(_lastExternalTarget); };
+        _tray.MenuRequested += (_, _) => ShowTrayMenu();
+
+        _updates = CreateUpdateService();
+        _settings.Changed += (_, settings) => ApplySettings(settings);
+        // 主题跟随系统时，系统切换深浅色要同步。事件在后台线程触发。
+        _systemColors.ColorValuesChanged += (_, _) => _dispatcher.TryEnqueue(ApplyTheme);
+        _instance.Activated += (_, command) => _dispatcher.TryEnqueue(() => RunCommand(command));
+        if (Environment.GetEnvironmentVariable("PASTEPLUS_WATCHDOG") == "1") _watchdog = new UiWatchdog(_dispatcher);
+        ApplySettings(_settings.Current);
+
+        if (dataNotice is not null) _notifier.Show("PastePlus", dataNotice);
+        AnnounceUpdateIfNeeded();
+        if (_store.RestoredFromBackup is not null)
+        {
+            _notifier.Show("PastePlus", L("数据库文件损坏，已从最近一次备份恢复。", "Database was corrupted and has been restored from the latest backup."));
+        }
+        // 开机自启时安静地待在托盘里；用户手动打开时直接弹出面板，让人知道程序已经在运行。
+        if (!_launchedAtLogin) ShowHistory();
+        if (_launchCommand is not null) RunCommand(_launchCommand);
+    }
+
+    /// <summary>历史面板的窗口配置（边框、透明背景）随形态不同，切换形态时重新创建窗口。</summary>
+    private void CreateHistoryWindow()
+    {
+        _historyWindow = new HistoryWindow(_history, _settings, _pasteTarget, _foreground, _settings.Current.HistoryPanelStyle);
+        _historyWindow.Notice += (_, message) => _notifier.Show("PastePlus", message);
+        _historyWindow.SettingsRequested += (_, _) => OpenSettings();
+        _historyWindow.PinRequested += async (_, record) => await PinRecordAsync(record);
+        _historyWindow.CollageRequested += async (_, record) => await AddToCollageAsync(record);
+        _historyWindow.TodoRequested += async (_, record) => await CreateTodoFromRecordAsync(record);
+        _historyWindow.QrRequested += async (_, record) => await CreateQrFromRecordAsync(record);
+    }
+
+    /// <summary>另一个实例转来的命令：null 打开历史面板；<c>settings:分区</c> 打开设置的那一页。</summary>
+    private void RunCommand(string? command)
+    {
+        if (command is null) { ShowHistory(); return; }
+        if (command.StartsWith("settings:", StringComparison.Ordinal))
+        {
+            OpenSettings();
+            _settingsWindow?.ShowSection(command["settings:".Length..]);
+        }
+    }
+
+    /// <summary>记下最近一个外部应用的窗口（托盘、任务栏和本程序自己的窗口不算）。</summary>
+    private void RememberForeground()
+    {
+        var target = _pasteTarget.CaptureForeground();
+        if (!target.IsEmpty) _lastExternalTarget = target;
+    }
+
+    /// <summary>
+    /// 历史快捷键：「跟随光标」形态在鼠标旁弹出托盘同款紧凑面板（mac 0.18.11），
+    /// 其他形态切换卡片栏 / 晾衣架面板。
+    /// </summary>
+    private void ToggleHistory()
+    {
+        Log.Info($"历史快捷键：{_settings.Current.HistoryPanelStyle}");
+        if (_settings.Current.HistoryPanelStyle == HistoryPanelStyle.Cursor)
+        {
+            _historyWindow.HideForQuickAction();
+            _trayWindow.ToggleAtCursor(_lastExternalTarget);
+        }
+        else
+        {
+            _trayWindow.Hide();
+            _historyWindow.Toggle();
+        }
+    }
+
+    /// <summary>启动、重复启动和托盘菜单“打开历史”：按当前形态打开历史面板。</summary>
+    private void ShowHistory()
+    {
+        if (_settings.Current.HistoryPanelStyle == HistoryPanelStyle.Cursor) _trayWindow.ShowAtCursor(_lastExternalTarget);
+        else _historyWindow.Show();
+    }
+
+    private async Task AddToCollageAsync(ClipboardRecord record)
+    {
+        try
+        {
+            if (_history.ImageFilePath(record) is { } path)
+            {
+                var bytes = await File.ReadAllBytesAsync(path);
+                if (_shuttingDown) return;
+                OpenCollage();
+                if (_collageWindow is { } collage) await collage.AddAsync(bytes);
+            }
+            else
+            {
+                if (_shuttingDown) return;
+                OpenCollage();
+            }
+            _historyWindow.HideForQuickAction();
+        }
+        catch (Exception error) { Log.Error("历史加入拼图失败", error); _notifier.Show("PastePlus", L("无法读取这张图片", "Unable to read this image")); }
+    }
+
+    private async Task CreateTodoFromRecordAsync(ClipboardRecord record)
+    {
+        try
+        {
+            var window = OpenUtilities(qr: false);
+            _historyWindow.HideForQuickAction();
+            await window.EditTodoAsync(new() { Title = record.Preview, Detail = record.Text ?? "", SourceId = record.Id });
+        }
+        catch (Exception error) { Log.Error("历史转待办失败", error); _notifier.Show("PastePlus", L("无法创建待办，请重试", "Unable to create todo. Please try again.")); }
+    }
+
+    private async Task CreateQrFromRecordAsync(ClipboardRecord record)
+    {
+        try
+        {
+            var text = record.Text ?? record.Preview; var png = await QrImages.GenerateAsync(text); var id = Guid.NewGuid();
+            var root = Path.Combine(AppPaths.Default.Root, "QRCodes"); Directory.CreateDirectory(root);
+            var name = id.ToString("N") + ".png"; await File.WriteAllBytesAsync(Path.Combine(root, name), png);
+            try { _store.SaveQr(new(id, text, name, record.Id, DateTimeOffset.UtcNow)); } catch { File.Delete(Path.Combine(root, name)); throw; }
+            _historyWindow.HideForQuickAction(); OpenUtilities(qr: true);
+        }
+        catch (Exception error) { Log.Error("历史生成二维码失败", error); _notifier.Show("PastePlus", error.Message); }
+    }
+
+    private void ApplySettings(AppSettings settings)
+    {
+        if (_shuttingDown) return;
+        var previous = _appliedSettings;
+        var languageChanged = previous is null || settings.Language != previous.Language;
+        if (languageChanged)
+        {
+            PastePlus.Core.Localization.AppLocalization.SetPreference(settings.Language);
+        }
+        var styleChanged = settings.HistoryPanelStyle != _historyWindow.Style;
+        if (styleChanged)
+        {
+            _historyWindow.Destroy();
+            CreateHistoryWindow();
+        }
+
+        if (previous is null || settings.HistoryHotKey != previous.HistoryHotKey)
+        {
+            if (!_hotKeys.Register(HistoryHotKeyId, settings.HistoryHotKey))
+            {
+                Log.Info($"历史快捷键 {settings.HistoryHotKey} 注册失败（被其他程序占用）");
+                _notifier.Show(L("快捷键冲突", "Shortcut Conflict"), L($"{settings.HistoryHotKey} 已被其他程序占用，请在设置中更换。", $"{settings.HistoryHotKey} is already in use by another app. Change it in Settings."));
+            }
+        }
+        if (previous is null || settings.ScreenshotHotKey != previous.ScreenshotHotKey)
+        {
+            if (!_hotKeys.Register(ScreenshotHotKeyId, settings.ScreenshotHotKey))
+                _notifier.Show(L("快捷键冲突", "Shortcut Conflict"), L($"{settings.ScreenshotHotKey} 已被占用，请在设置中更换截图快捷键。", $"{settings.ScreenshotHotKey} is already in use. Change the screenshot shortcut in Settings."));
+        }
+        if (previous is null || settings.OcrHotKey != previous.OcrHotKey)
+        {
+            if (!_hotKeys.Register(OcrHotKeyId, settings.OcrHotKey))
+                _notifier.Show(L("快捷键冲突", "Shortcut Conflict"), L($"{settings.OcrHotKey} 已被占用，请在设置中更换 OCR 快捷键。", $"{settings.OcrHotKey} is already in use. Change the OCR shortcut in Settings."));
+        }
+        if (previous is null || settings.CollageHotKey != previous.CollageHotKey)
+        {
+            if (!_hotKeys.Register(CollageHotKeyId, settings.CollageHotKey))
+                _notifier.Show(L("快捷键冲突", "Shortcut Conflict"), L("拼图快捷键已被占用", "Collage shortcut is already in use."));
+        }
+        if (previous is null || settings.TodoHotKey != previous.TodoHotKey)
+        {
+            if (!_hotKeys.Register(TodoHotKeyId, settings.TodoHotKey))
+                _notifier.Show(L("快捷键冲突", "Shortcut Conflict"), L("待办快捷键已被占用", "Todos shortcut is already in use."));
+        }
+        if (previous is null || !QuickActionsHotKeysEqual(previous.QuickActions, settings.QuickActions))
+        {
+            foreach (var id in _quickActionIds) _hotKeys.Unregister(id);
+            _quickActionIds.Clear();
+            for (var index = 0; index < settings.QuickActions.Count; index++)
+            {
+                var binding = settings.QuickActions[index];
+                var id = 100 + index;
+                if (!_hotKeys.Register(id, binding.HotKey))
+                    _notifier.Show(L("快捷键冲突", "Shortcut Conflict"), L($"{binding.Title} 的 {binding.HotKey} 已被占用，请在设置中更换。", $"{binding.HotKey} for {binding.Title} is already in use. Change it in Settings."));
+                else _quickActionIds.Add(id);
+            }
+        }
+
+        if (previous is null || styleChanged || settings.HistoryPanelPlacement != previous.HistoryPanelPlacement)
+            _historyWindow.ApplyPreferences();
+        if (previous is null || styleChanged || settings.Theme != previous.Theme || !Equals(settings.ThemeSurfaceSolidity, previous.ThemeSurfaceSolidity))
+            ApplyTheme();
+        if (previous is not null && languageChanged)
+            ApplyLanguage();
+        if (_updates is { } updates && (previous is null || settings.AutoCheckUpdates != previous.AutoCheckUpdates || settings.AutoInstallUpdates != previous.AutoInstallUpdates))
+        {
+            var turnedOn = settings.AutoInstallUpdates && !updates.AutomaticInstall;
+            updates.AutomaticChecks = settings.AutoCheckUpdates;
+            updates.AutomaticInstall = settings.AutoInstallUpdates;
+            if (!settings.AutoInstallUpdates) { _installTimer?.Stop(); _installTimer = null; }
+            // 刚打开“自动下载并安装”：已经下载好的马上进入空闲安装，没下载的马上查一次（mac 同样）。
+            if (turnedOn && updates.State.Status == UpdateStatus.ReadyToRestart) InstallWhenIdle();
+            else if (turnedOn && settings.AutoCheckUpdates && !UpdateConfig.IsBackgroundCheckDisabled) _ = updates.CheckAndDownloadAsync();
+        }
+        _appliedSettings = settings;
+    }
+
+    private static bool QuickActionsHotKeysEqual(IReadOnlyList<QuickActionBinding> left, IReadOnlyList<QuickActionBinding> right)
+    {
+        if (ReferenceEquals(left, right)) return true;
+        if (left.Count != right.Count) return false;
+        for (var index = 0; index < left.Count; index++)
+        {
+            if (left[index].HotKey != right[index].HotKey) return false;
+        }
+        return true;
+    }
+
+    /// <summary>先捕获外部目标，再后台查询完整历史，避免面板焦点覆盖粘贴目标。</summary>
+    private async Task RunQuickActionAsync(QuickActionBinding binding)
+    {
+        var target = _historyWindow.QuickActionTarget;
+        try
+        {
+            var record = await Task.Run(() => _history.Query(binding.HistoryQuery).Records.FirstOrDefault());
+            if (record is null) { _notifier.Show("PastePlus", L("这个位置还没有记录。", "No item at this position yet.")); return; }
+            if (binding.Action == QuickAction.Download)
+            {
+                var downloads = Windows.Storage.UserDataPaths.GetDefault().Downloads;
+                await Task.Run(() => ClipboardRecordExport.Save(record, _history.ImageFilePath(record), downloads));
+                _notifier.Show("PastePlus", L("已保存到下载文件夹。", "Saved to Downloads."));
+            }
+            else if (binding.Action == QuickAction.Pin) await PinRecordAsync(record);
+            else
+            {
+                _historyWindow.HideForQuickAction();
+                if (await _history.PasteAsync(record, target) == PastePlus.Core.Platform.PasteOutcome.CopiedOnly)
+                    _notifier.Show("PastePlus", L("已复制到剪贴板，请在目标窗口手动粘贴。", "Copied to clipboard. Paste manually in the target window."));
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Error("快速操作失败", error);
+            _notifier.Show("PastePlus", L("无法完成快速操作，请检查记录文件和目标应用。", "Quick action failed. Check the item file and target app."));
+        }
+    }
+
+    private void ApplyTheme()
+    {
+        _historyWindow.ApplyTheme(_settings.Current.Theme);
+        _settingsWindow?.ApplyTheme(_settings.Current.Theme);
+        _trayWindow.ApplyTheme(_settings.Current.Theme);
+        // 待办 / 二维码窗口常驻在屏幕一侧，跟着实时换配色（拼图、钉图仍在下次打开时生效）。
+        foreach (var window in _utilities) window.ApplyTheme(Palette.For(_settings.Current));
+    }
+
+    private void ApplyLanguage()
+    {
+        _historyWindow.ApplyLanguage();
+        _settingsWindow?.ApplyLanguage();
+        _trayWindow.ApplyLanguage();
+        foreach (var window in _utilities) window.ApplyLanguage();
+    }
+
+    /// <summary>启动时清理一次过期记录，之后每天一次。</summary>
+    private void StartMaintenance()
+    {
+        _ = Task.Run(_history.RunMaintenance);
+        _maintenanceTimer = _dispatcher.CreateTimer();
+        _maintenanceTimer.Interval = TimeSpan.FromDays(1);
+        _maintenanceTimer.Tick += (_, _) => Task.Run(_history.RunMaintenance);
+        _maintenanceTimer.Start();
+    }
+
+    private UpdateService? CreateUpdateService()
+    {
+        if (!UpdateConfig.IsConfigured)
+        {
+            Log.Warn("未配置更新公钥，不检查更新");
+            return null;
+        }
+        var source = new SignedFeedSource(UpdateConfig.FeedUrl, UpdateConfig.PublicKey);
+        var manager = new UpdateManager(source, null, null);
+        var updates = new UpdateService(manager, source)
+        {
+            AutomaticChecks = _settings.Current.AutoCheckUpdates,
+            AutomaticInstall = _settings.Current.AutoInstallUpdates,
+        };
+        updates.StateChanged += (_, state) => _dispatcher.TryEnqueue(() => OnUpdateState(state));
+        if (UpdateConfig.IsBackgroundCheckDisabled)
+            Log.Info("已通过 PASTEPLUS_DISABLE_UPDATES 跳过后台更新检查");
+        else
+            updates.StartBackgroundChecks();
+        return updates;
+    }
+
+    private void AnnounceUpdateIfNeeded()
+    {
+        var versionFile = AppPaths.Default.LastVersionFile;
+        string? previous = null;
+        try
+        {
+            if (File.Exists(versionFile))
+            {
+                previous = File.ReadAllText(versionFile).Trim();
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Warn($"读取上次运行版本号失败：{error.Message}");
+        }
+
+        var current = AppInfo.Version;
+        if (!string.Equals(previous, current, StringComparison.Ordinal))
+        {
+            try
+            {
+                File.WriteAllText(versionFile, current);
+            }
+            catch (Exception error)
+            {
+                Log.Warn($"写入当前版本号失败：{error.Message}");
+            }
+        }
+
+        if (!UpdateAnnouncementPolicy.ShouldAnnounceUpdate(previous, current, _updated)) return;
+
+        Log.Info($"版本更新完成：{previous ?? "-"} -> {AppInfo.VersionLabel}（auto={_updated}）");
+        _notifier.ShowWithLink(
+            L($"PastePlus 已更新到 v{current}", $"PastePlus updated to v{current}"),
+            _updated
+                ? L("新版本已自动安装并重新打开，点击查看本次更新内容。", "The new version was installed automatically. Click to see what's new.")
+                : L("新版本已安装完成，点击查看本次更新内容。", "The update is installed. Click to see what's new."),
+            L("查看更新内容", "View Release Notes"),
+            UpdateConfig.ChangelogUri(current));
+    }
+
+    /// <summary>
+    /// 与 mac 相同：开了自动安装就在空闲时安装并重新打开；没开时用系统通知告诉用户有新版本（每个版本只提醒一次）。
+    /// </summary>
+    private void OnUpdateState(UpdateState state)
+    {
+        if (_shuttingDown) return;
+        if (state.Status == UpdateStatus.Available && state.Version != _announcedVersion)
+        {
+            _announcedVersion = state.Version;
+            _notifier.ShowWithLink(
+                L($"PastePlus v{state.Version} 可以更新了", $"PastePlus v{state.Version} is available"),
+                L("打开设置 › 通用，或右键托盘图标选择“下载并安装”。", "Open Settings › General, or right-click the tray icon and choose Download & Install."),
+                L("查看更新内容", "View Release Notes"),
+                UpdateConfig.ChangelogUri(state.Version));
+        }
+        else if (state.Status == UpdateStatus.ReadyToRestart)
+        {
+            if (_settings.Current.AutoInstallUpdates) InstallWhenIdle();
+            else
+            {
+                _notifier.ShowWithLink(
+                    L("PastePlus 有新版本", "PastePlus Update Ready"),
+                    L($"v{state.Version} 已下载，右键托盘图标选择“重启更新”。", $"v{state.Version} is downloaded. Right-click the tray icon and choose Restart to Update."),
+                    L("查看更新内容", "View Release Notes"),
+                    UpdateConfig.ChangelogUri(state.Version));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 空闲时安装：面板、设置、钉图、截图、拼图、待办、录屏都关着才重启，否则 30 秒后再看（mac installPendingUpdateWhenIdle）。
+    /// 用户一直在用也没关系，退出程序时同样会安装。
+    /// </summary>
+    private void InstallWhenIdle()
+    {
+        if (_shuttingDown || _updates?.State.Status != UpdateStatus.ReadyToRestart || !_settings.Current.AutoInstallUpdates) return;
+        if (!IsBusyForUpdate())
+        {
+            _installTimer?.Stop();
+            RestartForUpdate(automatic: true);
+            return;
+        }
+        if (_installTimer is not null) return;
+        _installTimer = _dispatcher.CreateTimer();
+        _installTimer.Interval = TimeSpan.FromSeconds(30);
+        _installTimer.Tick += (_, _) => InstallWhenIdle();
+        _installTimer.Start();
+    }
+
+    private bool IsBusyForUpdate() =>
+        _historyWindow.AppWindow.IsVisible || _trayWindow.AppWindow.IsVisible || _settingsWindow is not null
+        || _startingCapture || _captureWindows.Count > 0 || _pinWindows.Count > 0 || _collageWindow is not null
+        || _utilities.Count > 0 || _mediaWindows.Count > 0;
+
+    private void ShowTrayMenu()
+    {
+        var paused = _settings.Current.IsMonitoringPaused;
+        var updateItem = _updates?.State.Status switch
+        {
+            UpdateStatus.ReadyToRestart => new TrayMenuItem(TrayCommand.Update, L($"重启更新到 v{_updates.State.Version}", $"Restart to Update to v{_updates.State.Version}")),
+            UpdateStatus.Available => new TrayMenuItem(TrayCommand.Update, L($"下载并安装 v{_updates.State.Version}", $"Download & Install v{_updates.State.Version}")),
+            _ => new TrayMenuItem(TrayCommand.Update, L("检查更新", "Check for Updates")),
+        };
+
+        var selected = _tray.ShowMenu(
+        [
+            new TrayMenuItem(TrayCommand.OpenHistory, $"{L("打开历史", "Open History")}\t{_settings.Current.HistoryHotKey}"),
+            new TrayMenuItem(TrayCommand.Screenshot, $"{L("区域截图", "Capture Region")}\t{_settings.Current.ScreenshotHotKey}"),
+            new TrayMenuItem(TrayCommand.Collage, L("拼图", "Collage")),
+            new TrayMenuItem(TrayCommand.Todos, L("待办", "Todos")),
+            new TrayMenuItem(TrayCommand.Qr, L("二维码", "QR Codes")),
+            new TrayMenuItem(TrayCommand.TogglePause, L("暂停记录剪贴板", "Pause Clipboard Monitoring"), paused),
+            TrayMenuItem.Separator,
+            new TrayMenuItem(TrayCommand.Settings, L("设置…", "Settings…")),
+            updateItem,
+            new TrayMenuItem(TrayCommand.Changelog, L("更新日志", "Release Notes")),
+            TrayMenuItem.Separator,
+            new TrayMenuItem(TrayCommand.Quit, L("退出 PastePlus", "Quit PastePlus")),
+        ]);
+
+        switch (selected)
+        {
+            case TrayCommand.OpenHistory:
+                ShowHistory();
+                break;
+            case TrayCommand.Screenshot:
+                _ = BeginScreenshotAsync();
+                break;
+            case TrayCommand.Collage: OpenCollage(); break;
+            case TrayCommand.Todos: OpenUtilities(qr: false); break;
+            case TrayCommand.Qr: OpenUtilities(qr: true); break;
+            case TrayCommand.TogglePause:
+                _settings.Update(s => s with { IsMonitoringPaused = !paused });
+                break;
+            case TrayCommand.Settings:
+                OpenSettings();
+                break;
+            case TrayCommand.Update:
+                OnUpdateCommand();
+                break;
+            case TrayCommand.Changelog:
+                ExternalLinks.Open(UpdateConfig.ChangelogUri(AppInfo.Version));
+                break;
+            case TrayCommand.Quit:
+                Quit();
+                break;
+        }
+    }
+
+    private void OnUpdateCommand()
+    {
+        if (_updates is null)
+        {
+            _notifier.Show("PastePlus", L("当前版本没有配置自动更新。", "Automatic updates are not configured in this build."));
+            return;
+        }
+        if (_updates.State.Status == UpdateStatus.ReadyToRestart)
+        {
+            RestartForUpdate();
+            return;
+        }
+        if (_updates.State.Status == UpdateStatus.Available)
+        {
+            _ = _updates.CheckAndDownloadAsync();
+            return;
+        }
+        OpenSettings();
+        _settingsWindow?.ShowUpdates();
+    }
+
+    /// <summary>先冻结所有屏幕，再显示遮罩，避免截到截图窗口自身。</summary>
+    private async Task BeginScreenshotAsync(bool ocr = false)
+    {
+        if (_shuttingDown || _startingCapture || _captureWindows.Count > 0) return;
+        _startingCapture = true;
+        _trayWindow.Hide();
+        try
+        {
+            var displays = DisplayArea.FindAll();
+            var windows = CaptureWindows.Snapshot();
+            var areas = new Windows.Graphics.RectInt32[displays.Count];
+            for (var index = 0; index < areas.Length; index++) areas[index] = displays[index].OuterBounds;
+            var frames = await Task.Run(() => areas.Select(area => ScreenCapture.Freeze(area.X, area.Y, area.Width, area.Height)).ToArray());
+            if (_shuttingDown) return;
+            foreach (var frame in frames)
+            {
+                var placement = (frame.X, frame.Y, frame.Width, frame.Height, WindowHelper.DpiForRect(frame.X, frame.Y, frame.Width, frame.Height));
+                var reused = _captureHosts.FindIndex(candidate => candidate.Placement == placement);
+                CaptureHost host;
+                if (reused >= 0) { host = _captureHosts[reused]; _captureHosts.RemoveAt(reused); }
+                else host = new CaptureHost();
+                host.Placement = placement;
+                try
+                {
+                    var window = new ScreenshotWindow(host, frame, Palette.For(_settings.Current), windows, _settings, _history.CopyImageAsync, _history.CopyTextAsync, (png, cornerRadius) => PinImageAsync(png, originalSize: true, cornerRadius: cornerRadius), EndScreenshot,
+                        message => _notifier.Show("PastePlus", message)) { OcrOnSelection = ocr };
+                    window.MediaWindowOpened += (_, media) =>
+                    {
+                        _mediaWindows.Add(media);
+                        media.WhenClosed(() => { _mediaWindows.Remove(media); MemoryTrim.Schedule(); });
+                    };
+                    _captureWindows.Add(window);
+                    await window.PrepareAsync();
+                    if (_shuttingDown) { EndScreenshot(); return; }
+                }
+                catch
+                {
+                    if (!_captureWindows.Any(existing => ReferenceEquals(existing.Host, host))) host.Destroy();
+                    throw;
+                }
+            }
+            if (_shuttingDown) { EndScreenshot(); return; }
+            var (cursorX, cursorY) = WindowHelper.CursorPosition();
+            for (var index = 0; index < frames.Length; index++)
+            {
+                var frame = frames[index];
+                _captureWindows[index].Present(cursorX >= frame.X && cursorX < frame.X + frame.Width && cursorY >= frame.Y && cursorY < frame.Y + frame.Height);
+            }
+            // 屏幕布局或缩放变了：没对上任何一块屏幕的旧宿主不会再用到，关掉。
+            foreach (var stale in _captureHosts) stale.Destroy();
+            _captureHosts.Clear();
+        }
+        catch (Exception error)
+        {
+            EndScreenshot();
+            if (!_shuttingDown)
+            {
+                Log.Error("开始截图失败", error);
+                _notifier.Show("PastePlus", L("无法开始截图，请检查屏幕状态后重试。", "Unable to start screenshot. Check display state and try again."));
+            }
+        }
+        finally { _startingCapture = false; }
+    }
+
+    private void EndScreenshot()
+    {
+        foreach (var window in _captureWindows)
+        {
+            window.Dismiss();
+            // 最多留 4 个（四块屏）；宿主隐藏着等下次截图。
+            if (!_shuttingDown && _captureHosts.Count < 4) _captureHosts.Add(window.Host);
+            else window.Host.Destroy();
+        }
+        _captureWindows.Clear();
+        if (!_shuttingDown) MemoryTrim.Schedule();
+    }
+
+    private async Task PinImageAsync(byte[] png, bool originalSize = false, double cornerRadius = 0)
+    {
+        var pin = await PinWindow.FromImageAsync(png, Palette.For(_settings.Current), _clipboard.WriteImageAsync,
+            message => _notifier.Show("PastePlus", message), cornerRadius);
+        PresentPin(pin, originalSize);
+    }
+
+    /// <summary>
+    /// 图片按原始像素（100%）钉图，与截图钉图一致，超出屏幕可拖动或滚轮缩放（mac 历史钉图限制在 520×720 内，Windows 按用户要求不限制）；
+    /// 文本与链接按当前主题渲染为卡片；成功后再收起历史。
+    /// </summary>
+    private async Task PinRecordAsync(PastePlus.Core.Models.ClipboardRecord record)
+    {
+        try
+        {
+            if (record.Kind == PastePlus.Core.Models.ClipboardKind.Image)
+            {
+                var path = _history.ImageFilePath(record) ?? throw new FileNotFoundException(L("图片已不存在", "Image file no longer exists"));
+                await PinImageAsync(await File.ReadAllBytesAsync(path), originalSize: true);
+            }
+            else if (record.Kind == PastePlus.Core.Models.ClipboardKind.File && record.FilePaths is [var filePath] && await PixelImages.FilePinPreviewAsync(filePath) is { } preview)
+            {
+                await PinImageAsync(preview, originalSize: true);
+            }
+            else
+            {
+                var text = record.Kind == PastePlus.Core.Models.ClipboardKind.File ? string.Join("\n", record.FilePaths.Select(Path.GetFileName)) : record.Text ?? record.UrlString ?? record.Preview;
+                if (string.IsNullOrWhiteSpace(text)) return;
+                PresentPin(PinWindow.FromText(text, Palette.For(_settings.Current), _clipboard.WriteImageAsync,
+                    message => _notifier.Show("PastePlus", message)));
+            }
+            _historyWindow.HideForQuickAction();
+        }
+        catch (Exception error) { Log.Error("钉住历史记录失败", error); _notifier.Show("PastePlus", L("无法钉住记录，请检查图片文件后重试。", "Unable to pin item. Check the image file and try again.")); }
+    }
+
+    private void PresentPin(PinWindow pin, bool originalSize = false)
+    {
+        _pinWindows.Add(pin);
+        pin.WhenClosed(() => { _pinWindows.Remove(pin); MemoryTrim.Schedule(); });
+        pin.Present(originalSize);
+    }
+
+    private void OpenSettings()
+    {
+        if (_settingsWindow is null)
+        {
+            _settingsWindow = new SettingsWindow(_settings, _history, _updates, AppPaths.Default, RestartForUpdate, RestartToMoveData);
+            _settingsWindow.WhenClosed(() => _settingsWindow = null);
+            _settingsWindow.ApplyTheme(_settings.Current.Theme);
+        }
+        _settingsWindow.Activate();
+    }
+
+    private void OpenCollage()
+    {
+        _trayWindow.Hide();
+        if (_collageWindow is null)
+        {
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            // 与 mac 一样，复制的拼图记入历史。
+            _collageWindow = new CollageWindow(_history, Palette.For(_settings.Current), _history.CopyImageAsync, _settings);
+            if (started.ElapsedMilliseconds > 150) Log.Info($"拼图窗口创建耗时 {started.ElapsedMilliseconds} ms");
+            _collageWindow.WhenClosed(() => { _collageWindow = null; MemoryTrim.Schedule(); });
+        }
+        _collageWindow.Activate();
+    }
+
+    private UtilitiesWindow OpenUtilities(bool qr)
+    {
+        _trayWindow.Hide();
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var window = new UtilitiesWindow(_store, Palette.For(_settings.Current), _clipboard.WriteImageAsync, qr, _settings.Current.TodoPanelOnLeft);
+        if (started.ElapsedMilliseconds > 150) Log.Info($"待办窗口创建耗时 {started.ElapsedMilliseconds} ms");
+        _utilities.Add(window); window.WhenClosed(() => { _utilities.Remove(window); MemoryTrim.Schedule(); }); window.Activate();
+        return window;
+    }
+
+    private void RestartForUpdate() => RestartForUpdate(automatic: false);
+
+    private void RestartForUpdate(bool automatic)
+    {
+        if (_updates is null) return;
+        if (!CanEndMediaSession()) return;
+        Shutdown();
+        _updates.RestartToApply(automatic); // Velopack 会结束当前进程，替换文件后重新启动
+    }
+
+    /// <summary>
+    /// 换数据位置：记下新位置后重启，新进程在打开数据库之前移动数据。
+    /// 新进程带 --wait-for 当前进程号，等这里完全退出（释放单实例锁和数据库）再继续。
+    /// </summary>
+    private void RestartToMoveData(string target)
+    {
+        if (!CanEndMediaSession()) return;
+        AppPaths.RequestMove(target);
+        Shutdown();
+        _instance.Dispose();
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!)
+        {
+            ArgumentList = { "--wait-for", Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+            UseShellExecute = false,
+        });
+        Exit();
+    }
+
+    private void Quit()
+    {
+        if (!CanEndMediaSession()) return;
+        _updates?.ApplyOnExitIfReady();
+        Shutdown();
+        Exit();
+    }
+
+    /// <summary>未保存录屏先回到控制窗口处理，退出与更新不能绕过保留临时帧的确认。</summary>
+    private bool CanEndMediaSession()
+    {
+        var recording = _mediaWindows.OfType<RecordingWindow>().FirstOrDefault(window => window.HasUnsavedWork);
+        if (recording is null) return true;
+        recording.Activate();
+        _notifier.Show("PastePlus", L("请先导出录屏，或关闭录屏窗口并确认保留临时帧，再退出或重启更新。", "Export the recording or close the recording window first before quitting or restarting for an update."));
+        return false;
+    }
+
+    private void Shutdown()
+    {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+        Log.Info("PastePlus 退出");
+        EndScreenshot();
+        foreach (var host in _captureHosts) host.Destroy();
+        _captureHosts.Clear();
+        foreach (var pin in _pinWindows.ToArray()) pin.Close();
+        foreach (var window in _utilities.ToArray()) window.Close();
+        foreach (var window in _mediaWindows.ToArray()) window.Close();
+        _collageWindow?.Close();
+        _historyWindow.Destroy();
+        _trayWindow.Destroy();
+        _installTimer?.Stop();
+        _installTimer = null;
+        _maintenanceTimer?.Stop();
+        _foregroundPoll?.Stop();
+        try { _watchdog?.Dispose(); }
+        catch (Exception error) { Log.Error("停止卡顿检测失败", error); }
+        try { _updates?.Dispose(); }
+        catch (Exception error) { Log.Error("关闭更新服务失败", error); }
+        try { _history.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); }
+        catch (Exception error) { Log.Error("关闭历史服务失败", error); }
+        foreach (var disposable in Enumerable.Reverse(_disposables))
+        {
+            try { disposable.Dispose(); }
+            catch (Exception error) { Log.Error("退出清理资源失败", error); }
+        }
+        try { _store.Dispose(); }
+        catch (Exception error) { Log.Error("关闭数据库失败", error); }
+    }
+
+    private T Track<T>(T disposable) where T : IDisposable
+    {
+        _disposables.Add(disposable);
+        return disposable;
+    }
+
+    private readonly XamlControlsXamlMetaDataProvider _xamlMetadata = new();
+
+    public IXamlType GetXamlType(Type type) => _xamlMetadata.GetXamlType(type);
+
+    public IXamlType GetXamlType(string fullName) => _xamlMetadata.GetXamlType(fullName);
+
+    public XmlnsDefinition[] GetXmlnsDefinitions() => _xamlMetadata.GetXmlnsDefinitions();
+}

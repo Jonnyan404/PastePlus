@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    PastePlus 安装程序：先让用户选择程序和数据的位置，再用 Velopack 的 Setup.exe 安装到所选位置（installto 参数）。
+    Velopack 的 Setup.exe 是一键安装、没有选择位置的界面，所以由这个外壳负责选位置；自动更新和卸载仍由 Velopack 处理。
+    打包时用 MSBuild 属性 VelopackSetup=<vpk pack 生成的 Setup.exe 绝对路径> 把它嵌进来；不传时只能做编译检查。
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>PastePlus-Setup</AssemblyName>
+    <RootNamespace>PastePlus.Installer</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\PastePlus.App\Assets\PastePlus.ico</ApplicationIcon>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 与 App / Core 共用的规则和系统对话框，以源文件链接，不引入 WinUI、SQLite 等依赖。 -->
+    <Compile Include="..\PastePlus.Core\Localization\AppLocalization.cs" Link="Shared\AppLocalization.cs" />
+    <Compile Include="..\PastePlus.Core\Storage\FolderLocations.cs" Link="Shared\FolderLocations.cs" />
+    <Compile Include="..\PastePlus.Native\Windowing\FolderDialog.cs" Link="Shared\FolderDialog.cs" />
+    <Compile Include="..\PastePlus.Native\Windowing\MessageBoxes.cs" Link="Shared\MessageBoxes.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="PastePlus.Core.Localization.AppLocalization" Static="true" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(VelopackSetup)' != ''">
+    <EmbeddedResource Include="$(VelopackSetup)" LogicalName="Setup.exe" />
+  </ItemGroup>
+</Project>

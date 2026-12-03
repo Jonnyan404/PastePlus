@@ -1,0 +1,151 @@
+<div align="center">
+  <img src="Resources/AppIconSource.png" alt="PastePlus Icon" width="96" height="96" />
+  <h1>PastePlus</h1>
+  <p>
+    <strong>Native clipboard history, screenshot &amp; scrolling capture, auto-zoom screen recording, pin-to-screen, collage, and local Todo/QR workbench.</strong><br />
+    Built in native <strong>Swift 6</strong> (macOS) and native <strong>C# / WinUI 3 Native AOT</strong> (Windows). Zero Electron. 100% local.
+  </p>
+  <p>
+    <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+  </p>
+  <p>
+    <a href="https://github.com/k7airos/PastePlus/releases"><img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" /></a>
+    <a href="https://github.com/k7airos/PastePlus/releases"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows&logoColor=white" alt="Windows 10/11 x64" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3%20%2B%20Commercial-blue" alt="GPLv3 + Commercial License" /></a>
+    <a href="https://pasteplus.akang.store/en"><img src="https://img.shields.io/badge/Live%20Demo-pasteplus.akang.store-750EE4" alt="Interactive Website" /></a>
+  </p>
+</div>
+
+---
+
+<p align="center">
+  <img src="docs/assets/preview-clothesline-hero.png" alt="PastePlus Liquid Glass Clothesline with Custom Panel Backdrop" width="100%" /><br />
+  <sub><strong>Liquid Glass + Clothesline Mode</strong> · Transparent drag-and-drop cards with custom panel backdrop slices</sub>
+</p>
+
+> **Interactive Preview:** Try the UI directly in your browser at **[pasteplus.akang.store/en](https://pasteplus.akang.store/en)**.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/preview-history.png" alt="Cards Bar &amp; Pin-to-Screen" width="100%" /><br />
+      <sub><strong>Cards Bar &amp; Pin-to-Screen</strong> · Bottom/top history bar, file paths, color swatches &amp; floating pins</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/preview-capture.png" alt="Screenshot Annotations &amp; Shared Numbering" width="100%" /><br />
+      <sub><strong>Screenshot &amp; Annotate</strong> · Curved arrows, shared numbering, scrolling capture</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/preview-recording.png" alt="Auto-Zoom Region Screen Recorder" width="100%" /><br />
+      <sub><strong>Auto-Zoom Region Recorder</strong> · MP4/GIF, system audio + mic mix, click &amp; key HUD</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/preview-themes.png" alt="Liquid Glass, 7 Themes &amp; Custom Panel Backdrop" width="100%" /><br />
+      <sub><strong>Liquid Glass, 7 Themes &amp; Custom Backdrop</strong> · Live opacity control, panel backdrop preview &amp; Midnight Ink</sub>
+    </td>
+  </tr>
+</table>
+
+## Download & Install
+
+| Platform | Latest | Direct Download | Package Manager |
+| --- | --- | --- | --- |
+| **macOS** (14+ Apple Silicon) | `v0.20.4` | [GitHub Releases (.dmg / .zip)](https://github.com/k7airos/PastePlus/releases/latest) · [Website](https://pasteplus.akang.store/en) | `brew tap k7airos/tap && brew trust k7airos/tap && brew install --cask pasteplus` |
+| **Windows** (10/11 x64) | `v0.14.1` | [GitHub Releases (Setup.exe / Portable.zip)](https://github.com/k7airos/PastePlus/releases) · [Website](https://pasteplus.akang.store/en) | `winget install k7airos.PastePlus` *(coming at launch)* |
+
+- **macOS:** Signed with Developer ID and notarized by Apple. On first launch, grant **Accessibility** (direct paste & key overlay) and **Screen Recording** (screenshot, scrolling capture & recording).
+- **Windows:** Self-contained WinUI 3 Native AOT build (no .NET runtime or Electron required). Supports custom program/data directories and portable mode.
+
+## Why PastePlus?
+
+Most desktop workflows piece together 3–4 separate paid apps (a clipboard manager + a screenshot annotator + an auto-zoom recorder + a pin/collage utility) or ship heavy Electron wrappers. PastePlus unifies them into one lightweight, offline-first native app on both macOS and Windows:
+
+| Capability | PastePlus | Typical Paid / Electron Suites |
+| --- | --- | --- |
+| **Runtime** | Pure Swift 6 (macOS) + C# / WinUI 3 Native AOT (Windows) | Electron / WebView or single-platform only |
+| **Privacy & Storage** | 100% local SQLite, zero account, password managers excluded | Cloud accounts or subscription telemetry |
+| **All-in-One Workflow** | Clipboard + Screenshot + Long Stitch + Auto-Zoom Recorder + Pin + Collage + Todo/QR | 3–4 separate subscriptions |
+| **Cross-Platform Parity** | Identical 7-table SQLite schema & keyboard workflow on macOS & Windows | Usually macOS-only or Windows-only |
+| **License & Price** | Free & Open Source (**GPLv3**) + Commercial Dual License | \$15–\$99+/yr per tool |
+
+## Features
+
+| Area | Highlights | macOS (`v0.20.4`) | Windows (`v0.14.1`) |
+| --- | --- | :---: | :---: |
+| **Clipboard History** | Text, links, colors, images, files (path-only, never loads files into RAM), fuzzy content & source-app search | ✅ | ✅ |
+| **3 Panel Modes** | Transparent **Clothesline** (drag-and-drop), bottom/top **Cards**, and **Follow Cursor** (multi-tab quick switcher) | ✅ | ✅ |
+| **Favorite Folders** | Color-coded folders, **Collecting Mode** (auto-file new copies), multi-select batch actions | ✅ | ✅ |
+| **Screenshot & Annotate** | Window snap, curved arrows, solid/dashed/wavy pen, shared sequence numbering across tools, mosaic, corner/padding/shadow, undo/redo, **Long Scrolling Capture** | ✅ | ✅ |
+| **OCR & Translation** | Native on-device OCR + optional user-configured OpenAI-compatible HTTPS translation | ✅ | ✅ |
+| **Region Recording** | MP4 & GIF, system audio + microphone mixed track, cursor/click/key overlays, **Auto-Zoom** with adjustable zoom & trigger sensitivity | ✅ | ✅ |
+| **Pin-to-Screen & Collage** | Float screenshots/images/text cards on top with scroll-zoom; 10-layout collage builder (1x–3x export) | ✅ | ✅ |
+| **Local Todo & QR** | Local task categories, priorities, due dates, QR generator & decoder | ✅ | ✅ |
+| **Quick Actions** | Global shortcuts to paste, pin, or download items #1–#5 from any category | ✅ | ✅ |
+| **Themes & Appearance** | Bilingual UI (Follow System / English / 简体中文), multi-theme presets & surface opacity | 7 themes (Liquid Glass, Sakura Paper, etc.) + Custom Panel Backdrop | 6 themes + Opacity slider |
+
+### Default Shortcuts
+
+| Action | macOS | Windows |
+| --- | --- | --- |
+| History Panel | `⌥⌘V` | `Ctrl+Alt+V` |
+| Region Screenshot | `⌥⌘S` | `Ctrl+Alt+S` |
+| Todo & QR | `⌥⌘T` | `Ctrl+Alt+T` |
+| Collage | `⌥⌘P` | `Ctrl+Alt+P` |
+| OCR | — | `Ctrl+Alt+O` |
+| Pin / Star (in panel) | `⌘P` / `⌘D` | `Ctrl+P` / `Ctrl+D` |
+
+All global and contextual shortcuts are customizable in Settings.
+
+## Build from Source
+
+### macOS (macOS 14+, Xcode 16+ / Swift 6)
+
+```bash
+# Run core behavior tests
+swift run PastePlusCoreBehaviorTests
+
+# Build debug executable
+swift build --product PastePlus
+
+# Build an ad-hoc signed local .app bundle (no Developer ID required, official auto-updates disabled)
+Scripts/build-app.sh --adhoc
+
+# Or sign with your own Keychain self-signed Code Signing certificate (keeps macOS Accessibility & Screen Recording grants across rebuilds; official auto-updates disabled)
+Scripts/build-app.sh --self-signed "Your Local Cert"
+
+open dist/PastePlus.app
+```
+
+### Windows (Windows 10 19041+ / Windows 11, .NET 10 SDK)
+
+```powershell
+cd windows
+dotnet test tests\PastePlus.Tests
+dotnet run --project src\PastePlus.App
+```
+
+On macOS, you can run all Windows unit tests and compile-check the Windows solution:
+
+```bash
+bash windows/scripts/check-on-mac.sh
+```
+
+See [windows/README.md](windows/README.md) for Windows AOT publishing and architecture details.
+
+## Support, Sponsors & Commercial Licensing
+
+PastePlus is developed and maintained independently by **Kairos**. Source code and official GitHub Releases are free under GPLv3.
+
+- **Sponsor Development:** [Afdian (爱发电)](https://ifdian.net/a/k7airos) (WeChat Pay / Alipay)
+- **Commercial Dual Licensing & Custom Native Development:**
+  Need a **commercial license** (to embed or redistribute PastePlus in a closed-source product without GPLv3 obligations) or looking for **custom native macOS (Swift) / Windows (C# WinUI 3)** desktop engineering? Email **`ancient1@agent.qq.com`**.
+- **More Projects:** Explore [pasteplus.akang.store/en](https://pasteplus.akang.store/en) and [akang.store](https://akang.store).
+
+## License & Trademarks
+
+- Licensed under the **GNU General Public License v3.0** with the **Microsoft Windows App SDK & WebView2 Section 7 Exception** — see [`LICENSE`](LICENSE).
+- The **PastePlus** name, official icons, Bundle ID (`local.pasteplus`), and official update feeds are reserved under GPLv3 §7(e) — see [`TRADEMARK.md`](TRADEMARK.md).
+- Third-party open-source notices are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+- External contributions require agreeing to our CLA — see [`CONTRIBUTING.md`](CONTRIBUTING.md).

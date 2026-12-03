@@ -1,0 +1,1274 @@
+using System.Diagnostics;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Shapes;
+using PastePlus.Core.Diagnostics;
+using PastePlus.Core.Presentation;
+using PastePlus.Core.Services;
+using PastePlus.Native.Capture;
+using PastePlus.Native.Windowing;
+using Windows.Foundation;
+using Windows.Graphics;
+using Windows.System;
+using Windows.UI.Core;
+using static PastePlus.App.Views.PanelControls;
+
+namespace PastePlus.App.Views;
+
+/// <summary>
+/// 每屏冻结选区与标注；坐标统一存为原始像素，导出只渲染选区内容。
+/// 显示在复用的 <see cref="CaptureHost"/> 里：截图状态每次新建，宿主窗口截完隐藏、下次再用。
+/// </summary>
+internal sealed partial class ScreenshotWindow
+{
+    private readonly CaptureHost _host;
+    private ScreenFrame _frame;
+    private readonly Palette _palette;
+    private readonly IReadOnlyList<CaptureWindowInfo> _windows;
+    /// <summary>悬停时识别到的界面元素（屏幕物理像素）及它所在的顶层窗口；单击时优先选它。</summary>
+    private CaptureRegion? _element;
+    private nint _elementWindow;
+    private Point _detectPoint;
+    private int _detectGeneration;
+    private bool _detectRetry;
+    private UiTimer? _detectTimer;
+    private readonly bool _animationsEnabled = new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+    private readonly CaptureSnapMorph _snapMorph = new();
+    private bool _morphSubscribed;
+    private CaptureSnapTarget? _hoverTarget;
+    private Point? _hoverCandidatePoint;
+    private CaptureSnapMorph.Sample? _morphSample;
+    private CaptureSnapHierarchy _hoverHierarchy = CaptureSnapHierarchy.Empty;
+    private bool _scrollLevelLocked;
+    private bool _hasDetectedElementsForPoint;
+    private int _pendingScrollSteps;
+    private readonly CaptureSnapScrollAccumulator _scrollAccumulator = new();
+    private bool _scrollHintVisible;
+    private UiTimer? _scrollHintTimer;
+    private readonly CaptureDocument _document = new();
+    private readonly SettingsService _settings;
+    private readonly Grid _root = new();
+    private readonly Canvas _overlay = new();
+    private readonly Canvas _scene = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    private readonly Canvas _annotations = new();
+    private readonly Rectangle _selection;
+    private readonly Border _toolbar;
+    private readonly TextBlock _hint;
+    private Border? _instructions;
+    private UiTimer? _statusTimer;
+    /// <summary>这次截图建的计时器，关闭时全部退订（见 <see cref="UiTimer"/>）。</summary>
+    private readonly List<UiTimer> _timers = [];
+    private readonly PastePlus.App.Services.LiveObjects.Token _live = PastePlus.App.Services.LiveObjects.Track("截图");
+    private readonly TextBox _text;
+    private readonly Func<byte[], Task> _copy;
+    /// <summary>复制识别出的文字、取色值：写入剪贴板并记入历史（App 传入 HistoryService.CopyTextAsync）。</summary>
+    private readonly Func<string, Task> _copyText;
+    private readonly Func<byte[], double, Task> _pin;
+    private readonly Action _finish;
+    private readonly Action<string> _notice;
+    private ImageSource? _background;
+    private Point? _start;
+    private CapturePoint? _strokeStart;
+    private CapturePoint _textStart;
+    private CaptureAnnotation? _draft;
+    private CaptureRegion _region;
+    private CaptureTool _tool;
+    private Guid? _selectedId;
+    private CaptureAnnotation? _moving;
+    private CapturePoint _moveStart;
+    private CaptureAnnotation? _movePreview;
+    private double _cornerRadius;
+    private bool _numbered;
+    private readonly List<CapturePoint> _penPoints = [];
+    private string _lineStyle = "solid";
+    private uint _color = AnnotationColors.Default;
+    /// <summary>最近一次在色盘里选的颜色，色板最后一格。</summary>
+    private uint? _customColor;
+    private double _size = 3;
+    private double _textSize = 18;
+    private bool _curved;
+    private int _resizeEdges;
+    private CaptureRegion _resizeOrigin;
+    private Point? _selectionMoveStart;
+    private CaptureRegion _selectionMoveOrigin;
+    private readonly bool _imageMode;
+    private double _imageScale;
+    private double _outputRadius;
+    private int _outputPadding;
+    private bool _outputShadow;
+    private readonly Debouncer _toolSizesDebouncer;
+    private readonly Debouncer _annotationPrefsDebouncer;
+    private readonly Debouncer _outputStyleDebouncer;
+    private bool _toolSizesDirty;
+    private bool _annotationPrefsDirty;
+    private bool _outputStyleDirty;
+    private Action? _cancelReveal;
+    private bool _locked;
+    private bool _saving;
+    private bool _closing;
+    private double Scale => _imageMode ? _imageScale : _root.XamlRoot?.RasterizationScale ?? WindowHelper.ScaleFor(Win32Interop.GetWindowFromWindowId(AppWindow.Id));
+
+    // 原来直接继承 Window 时用到的成员，转给宿主窗口。
+    public CaptureHost Host => _host;
+    private AppWindow AppWindow => _host.AppWindow;
+    private Microsoft.UI.Dispatching.DispatcherQueue DispatcherQueue => _host.DispatcherQueue;
+    private UIElement? Content { get => _host.Content; set => _host.Content = value; }
+    private string Title { get => _host.Title; set => _host.Title = value; }
+    private void Activate() => _host.Activate();
+    private void Close() => _host.Release();
+
+    private Action SafeAsync(string context, Func<Task> action) => async () =>
+    {
+        try { await action(); }
+        catch (Exception error)
+        {
+            Log.Error(context, error);
+            if (!_closing) _hint.Text = L("操作失败，请重试", "Action failed. Please try again.");
+        }
+    };
+
+    private UiTimer Timer(TimeSpan interval, Action tick)
+    {
+        var timer = new UiTimer(DispatcherQueue, interval, tick);
+        _timers.Add(timer);
+        return timer;
+    }
+
+    public ScreenshotWindow(CaptureHost host, ScreenFrame frame, Palette palette, IReadOnlyList<CaptureWindowInfo> windows, SettingsService settings,
+        Func<byte[], Task> copy, Func<string, Task> copyText, Func<byte[], double, Task> pin, Action finish, Action<string> notice, bool imageMode = false)
+    {
+        _host = host;
+        _frame = frame;
+        _imageMode = imageMode;
+        _palette = palette;
+        _windows = windows;
+        _settings = settings;
+        _numbered = settings.Current.ScreenshotNumberedAnnotations;
+        _color = settings.Current.ScreenshotAnnotationColor & 0xFFFFFF; // 记住上次的颜色
+        _customColor = settings.Current.ScreenshotCustomColor;
+        _cornerRadius = settings.Current.ScreenshotRectangleCornerRadius;
+        _size = settings.Current.ScreenshotStrokeSize; _textSize = settings.Current.ScreenshotTextSize;
+        _outputRadius = settings.Current.ScreenshotOutputRadius;
+        _outputPadding = settings.Current.ScreenshotPadding;
+        _outputShadow = settings.Current.ScreenshotShadow;
+        _toolSizesDebouncer = new Debouncer(DispatcherQueue, TimeSpan.FromMilliseconds(300), () => { if (!_closing && _toolSizesDirty) SaveToolSizes(); });
+        _annotationPrefsDebouncer = new Debouncer(DispatcherQueue, TimeSpan.FromMilliseconds(300), () => { if (!_closing && _annotationPrefsDirty) SaveAnnotationPreferences(); });
+        _outputStyleDebouncer = new Debouncer(DispatcherQueue, TimeSpan.FromMilliseconds(300), () => { if (!_closing && _outputStyleDirty) SaveOutputStyle(); });
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(settings.Current.ScreenshotSizesByDisplay)?[DisplayKey] is System.Text.Json.Nodes.JsonObject displaySizes)
+            {
+                if (displaySizes["stroke"] is System.Text.Json.Nodes.JsonValue stroke && stroke.TryGetValue(out double strokeSize) && double.IsFinite(strokeSize)) _size = Math.Clamp(strokeSize, 1, 20);
+                if (displaySizes["text"] is System.Text.Json.Nodes.JsonValue text && text.TryGetValue(out double savedTextSize) && double.IsFinite(savedTextSize)) _textSize = Math.Clamp(savedTextSize, 10, 72);
+            }
+        }
+        catch (System.Text.Json.JsonException error) { Log.Error("读取屏幕标注尺寸失败", error); }
+        _copy = copy;
+        _copyText = copyText;
+        _pin = pin;
+        _finish = finish;
+        _notice = notice;
+        _selection = new Rectangle { Stroke = Palette.Brush(palette.Accent), StrokeThickness = 2, IsHitTestVisible = false };
+        _hint = Label("", 13, palette.TextPrimary);
+        _text = new TextBox
+        {
+            Visibility = Visibility.Collapsed, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            PlaceholderText = L("输入或粘贴文字，Enter 完成，Shift+Enter 换行", "Type or paste text, Enter to finish, Shift+Enter for new line"), MinWidth = 0, MinHeight = 0,
+            Padding = new Thickness(CaptureTextBounds.HorizontalPadding, CaptureTextBounds.VerticalPadding, CaptureTextBounds.HorizontalPadding, CaptureTextBounds.VerticalPadding),
+            FontSize = 18, Background = Palette.Brush(palette.BgElevated), Foreground = Palette.Brush(palette.TextPrimary),
+            BorderBrush = Palette.Brush(palette.Accent), CornerRadius = new CornerRadius(6),
+        };
+        _text.PointerPressed += (_, args) => args.Handled = true;
+        _text.DoubleTapped += (_, args) => args.Handled = true;
+        _text.TextCompositionStarted += (_, _) => _composing = true;
+        _text.TextCompositionEnded += (_, _) => { _composing = false; DispatcherQueue.TryEnqueue(UpdateTextLayout); };
+        _text.TextChanged += (_, _) => { if (!_composing) UpdateTextLayout(); };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_text, L("截图文字标注", "Screenshot Text Annotation"));
+        _toolbar = BuildToolbar();
+        BuildSelectionChrome();
+        _root.RequestedTheme = palette.ElementTheme;
+        ApplySystemControlTheme(_root, palette);
+        _root.Background = Palette.Brush(palette.BgBase);
+        _overlay.Background = Palette.Brush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
+        _overlay.Children.Insert(0, _scene); // 遮罩盖在选区内容上，圆角预览才看得出来
+        _overlay.Children.Add(_selection);
+        AddSelectionDecorations();
+        _overlay.Children.Add(_toolbar);
+        // 与 mac 的 statusMessage 一样：平时不显示（用户反馈常驻的快捷键提示会挡住工具条），
+        // 只有出错、取色等状态消息时在底部居中出现，2.5 秒后自动消失。
+        _hint.Foreground = Palette.Brush(Windows.UI.Color.FromArgb(255, 255, 255, 255));
+        _hint.FontSize = 12;
+        _hint.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        _instructions = new Border { Padding = new Thickness(12, 7, 12, 7), CornerRadius = new CornerRadius(15), Background = Palette.Brush(Windows.UI.Color.FromArgb(184, 0, 0, 0)), Child = _hint, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+        _statusTimer = Timer(TimeSpan.FromSeconds(2.5), () => _instructions.Visibility = Visibility.Collapsed);
+        _hint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+        {
+            _instructions.Visibility = _hint.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            _statusTimer.Stop();
+            if (_hint.Text.Length > 0) _statusTimer.Start();
+        });
+        _instructions.SizeChanged += (_, _) => PlaceInstructions();
+        _overlay.SizeChanged += (_, _) => { PlaceInstructions(); UpdateSelectionChrome(); PlaceToolbar(); };
+        _overlay.Children.Add(_instructions);
+        _overlay.Children.Add(_text);
+        _root.Children.Add(_overlay);
+        Content = _root;
+        Title = L("PastePlus 截图", "PastePlus Screenshot");
+        if (!_imageMode) AppWindow.MoveAndResize(new RectInt32(frame.X, frame.Y, frame.Width, frame.Height));
+        if (_imageMode)
+        {
+            var cursor = WindowHelper.CursorPosition();
+            var area = DisplayArea.GetFromPoint(new PointInt32(cursor.X, cursor.Y), DisplayAreaFallback.Nearest).WorkArea;
+            AppWindow.MoveAndResize(area);
+            var dpi = WindowHelper.ScaleFor(Win32Interop.GetWindowFromWindowId(AppWindow.Id));
+            _imageScale = Math.Max(dpi, frame.Width / Math.Max(1, area.Width / dpi - 32));
+            _root.Width = frame.Width / _imageScale;
+            _root.Height = frame.Height / _imageScale;
+            _overlay.Children.Remove(_toolbar);
+            _toolbar.Visibility = Visibility.Visible;
+            Content = null;
+            var editor = new Grid { RequestedTheme = palette.ElementTheme, Background = Palette.Brush(palette.BgBase) };
+            ApplySystemControlTheme(editor, palette);
+            editor.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            editor.RowDefinitions.Add(new RowDefinition());
+            editor.Children.Add(_toolbar);
+            var scroller = new ScrollViewer { Content = _root, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            Grid.SetRow(scroller, 1); editor.Children.Add(scroller); Content = editor;
+            editor.PreviewKeyDown += OnKeyDown;
+            _toolbar.MaxWidth = area.Width / dpi;
+            _selection.Visibility = Visibility.Collapsed;
+            _toolbar.HorizontalAlignment = HorizontalAlignment.Center;
+            Title = L("PastePlus 长截图标注", "PastePlus Long Screenshot");
+        }
+        _host.CloseRequested = () => { if (!_closing) _finish(); };
+        _overlay.PointerPressed += BeginSelection;
+        _overlay.PointerMoved += MoveSelection;
+        _overlay.PointerReleased += EndSelection;
+        _overlay.PointerWheelChanged += OnOverlayPointerWheelChanged;
+        _scrollHintTimer = Timer(TimeSpan.FromMilliseconds(1500), () =>
+        {
+            _scrollHintVisible = false;
+            UpdateSelectionChrome();
+        });
+        _overlay.PointerCaptureLost += (_, _) =>
+        {
+            if (_start is null && _strokeStart is null && _moving is null && _resizeEdges == 0 && _selectionMoveStart is null) return;
+            _resizeEdges = 0;
+            _selectionMoveStart = null;
+            _start = null;
+            _strokeStart = null;
+            _draft = null;
+            _moving = null;
+            _movePreview = null;
+            Redraw();
+        };
+        _overlay.Children.Add(_loupe);
+        _overlay.DoubleTapped += (_, args) =>
+        {
+            if (_saving || !_locked || !CommitText()) return;
+            var position = args.GetPosition(_overlay);
+            if (Hit(position) is { Tool: CaptureTool.Text } annotation) BeginText(annotation.Start, annotation);
+            else if (!_imageMode && Contains(position) && _tool != CaptureTool.Text) _ = CompleteAsync("copy"); // mac：双击选区复制
+            args.Handled = true;
+        };
+        if (!_imageMode) _root.PreviewKeyDown += OnKeyDown;
+        SetTool(CaptureTool.Select);
+        if (_imageMode)
+        {
+            _region = new CaptureRegion(0, 0, frame.Width, frame.Height);
+            _locked = true;
+            SetTool(CaptureTool.Arrow);
+        }
+        Redraw();
+    }
+
+    public async Task PrepareAsync()
+    {
+        if (_closing || _frame.Pixels.Length == 0) return;
+        var nextBackground = await ImageRendering.FromPixelsAsync(_frame.Pixels, _frame.Width, _frame.Height);
+        if (_closing)
+        {
+            (nextBackground as IDisposable)?.Dispose();
+            return;
+        }
+        _background = nextBackground;
+        // 像素已经交给了界面，不必再等解码（SoftwareBitmapSource 不一定触发 ImageOpened）。
+        _backgroundOpened = true;
+        // 按冻结画面的原始尺寸摆放，不随窗口客户区拉伸，与选区里的画面像素对齐。
+        var background = new Image
+        {
+            Source = _background, Stretch = Stretch.Fill, Width = _frame.Width / Scale, Height = _frame.Height / Scale,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+        };
+        background.ImageOpened += (_, _) => _backgroundOpened = true;
+        _root.Children.Insert(0, background);
+        if (_imageMode) { BuildScene(); ShowSelection(); }
+    }
+
+    public void Present(bool focus)
+    {
+        if (_closing) return;
+        var hwnd = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
+        // 先隐藏着显示：头几帧还没画出冻结画面（只有底色）、细框也还没挪走，露出来就是一闪（用户反馈）。
+        if (!_imageMode) WindowHelper.SetCloaked(hwnd, true);
+        AppWindow.Show();
+        // WinUI 在显示时会恢复 OverlappedPresenter 的细边框：显示后再去一次，并把窗口摆回冻结画面的位置。
+        if (!_imageMode)
+        {
+            var (x, y, width, height) = WindowHelper.OuterRectForClient(hwnd, _frame.X, _frame.Y, _frame.Width, _frame.Height);
+            AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
+        }
+        Log.Info($"截图遮罩：{WindowHelper.DescribeStyle(hwnd)}，冻结画面 {_frame.Width}x{_frame.Height}");
+        if (focus) { Activate(); WindowHelper.BringToForeground(Win32Interop.GetWindowFromWindowId(AppWindow.Id)); }
+        _overlay.IsTabStop = true;
+        if (focus) _overlay.Focus(FocusState.Programmatic);
+        if (!_imageMode && focus)
+        {
+            var (cursorX, cursorY) = WindowHelper.CursorPosition();
+            var localPoint = new Point((cursorX - _frame.X) / Scale, (cursorY - _frame.Y) / Scale);
+            var window = CaptureElementPolicy.WindowAt(_windows, cursorX, cursorY);
+            var childRegions = window is not null ? CaptureElementPolicy.ChildRegions(window, cursorX, cursorY) : Array.Empty<CaptureRegion>();
+            var deepestRegion = childRegions.Count > 0 ? childRegions[^1] : (CaptureRegion?)null;
+            _hoverHierarchy = CaptureSnapHierarchy.Build([], null, childRegions, window?.Bounds, ScreenBounds);
+            var initial = _hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(null, deepestRegion, window?.Bounds, ScreenBounds);
+            _hasDetectedElementsForPoint = false;
+            _scrollLevelLocked = false;
+            _pendingScrollSteps = 0;
+            CommitHoverTarget(initial, localPoint, animate: false);
+            ScheduleElementDetection(localPoint, retry: false);
+        }
+        if (!_imageMode) RevealWhenRendered(hwnd, focus);
+    }
+
+    private bool _backgroundOpened;
+
+    /// <summary>
+    /// 冻结画面解码完成并画过两帧后再露出窗口；没收到 ImageOpened 时最多等 6 帧，再兜底 300ms，绝不让遮罩一直隐藏。
+    /// </summary>
+    private void RevealWhenRendered(nint hwnd, bool focus)
+    {
+        _cancelReveal?.Invoke();
+        var frames = 0;
+        var revealed = false;
+        UiTimer? fallback = null;
+        void OnRendering(object? sender, object args)
+        {
+            frames++;
+            if (frames >= 6 || _backgroundOpened && frames >= 2) Reveal();
+        }
+        void Cancel()
+        {
+            if (revealed) return;
+            revealed = true;
+            _cancelReveal = null;
+            CompositionTarget.Rendering -= OnRendering;
+            fallback?.Dispose();
+            WindowHelper.SetCloaked(hwnd, false);
+        }
+        void Reveal()
+        {
+            if (revealed) return;
+            revealed = true;
+            _cancelReveal = null;
+            CompositionTarget.Rendering -= OnRendering;
+            fallback?.Dispose();
+            WindowHelper.SetCloaked(hwnd, false);
+            if (_closing) return;
+            // 隐藏期间激活可能没拿到前台，露出来后再确认一次焦点。
+            if (focus) { WindowHelper.BringToForeground(hwnd); _overlay.Focus(FocusState.Programmatic); }
+        }
+        _cancelReveal = Cancel;
+        fallback = Timer(TimeSpan.FromMilliseconds(300), Reveal);
+        CompositionTarget.Rendering += OnRendering;
+        fallback.Start();
+    }
+
+    /// <summary>
+    /// 关闭并立即放掉整屏冻结画面（像素数组 + 解码后的位图，4K 屏一张约 33MB）。
+    /// WinUI 关掉的窗口不一定马上被回收，只要还引用着画面，多截几次内存就一路涨（用户反馈 400MB）。
+    /// </summary>
+    public void Dismiss()
+    {
+        if (_closing) return;
+        _closing = true;
+        _cancelReveal?.Invoke();
+        _cancelReveal = null;
+        _toolSizesDebouncer.Dispose();
+        _annotationPrefsDebouncer.Dispose();
+        _outputStyleDebouncer.Dispose();
+        FlushPendingSettings();
+        foreach (var timer in _timers) timer.Dispose();
+        _timers.Clear();
+        CancelElementDetection();
+        StopSnapMorph();
+        _snapMorph.Reset();
+        ResetScrollSnapState();
+        CompositionTarget.Rendering -= RedrawOnRendering;
+        foreach (var layer in _annotations.Children.OfType<Canvas>())
+        foreach (var image in layer.Children.OfType<Image>())
+            image.Source = null;
+        foreach (var layer in _layers.Values)
+        foreach (var image in layer.Children.OfType<Image>())
+            image.Source = null;
+        _layers.Clear();
+        _penLayer = null;
+        foreach (var image in _root.Children.OfType<Image>()) image.Source = null;
+        foreach (var image in _scene.Children.OfType<Image>()) image.Source = null;
+        _scene.Children.Clear();
+        _annotations.Children.Clear();
+        _loupe.Children.Clear();
+        _loupeCells = null;
+        _root.Children.Clear();
+        // SoftwareBitmapSource 持有一份显存 / 内存里的整屏画面，关窗时立即释放。
+        (_background as IDisposable)?.Dispose();
+        _background = null;
+        _document.Clear();
+        _frame = _frame with { Pixels = [] };
+        Content = null;
+        Close();
+    }
+
+    private void SetTool(CaptureTool tool)
+    {
+        if (!CommitText()) return;
+        var changed = _tool != tool;
+        _tool = tool;
+        _picking = false;
+        _loupe.Visibility = Visibility.Collapsed;
+        RefreshToolButtons();
+        if (changed || _options.Children.Count == 0) BuildOptions();
+        _overlay.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>框选后保持选区；只有明确切回选区工具才重新框选。</summary>
+    private void BeginSelection(object sender, PointerRoutedEventArgs args)
+    {
+        if (_picking) { _ = PickAsync(args.GetCurrentPoint(_overlay).Position); return; }
+        if (_saving || !args.GetCurrentPoint(_overlay).Properties.IsLeftButtonPressed) return;
+        if (!CommitText()) return;
+        var point = args.GetCurrentPoint(_overlay).Position;
+        Activate();
+        _overlay.Focus(FocusState.Pointer);
+        if (!_imageMode && _locked && Contains(point) && Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Space).HasFlag(CoreVirtualKeyStates.Down))
+        {
+            _selectionMoveStart = point;
+            _selectionMoveOrigin = _region;
+            _overlay.CapturePointer(args.Pointer);
+            return;
+        }
+        if (_locked && _tool != CaptureTool.Select)
+        {
+            var tolerance = 6 * Scale;
+            var physicalX = point.X * Scale; var physicalY = point.Y * Scale;
+            _resizeEdges = (Math.Abs(physicalX - _region.X) <= tolerance ? 1 : Math.Abs(physicalX - _region.X - _region.Width) <= tolerance ? 2 : 0)
+                | (Math.Abs(physicalY - _region.Y) <= tolerance ? 4 : Math.Abs(physicalY - _region.Y - _region.Height) <= tolerance ? 8 : 0);
+            if (!_imageMode && _resizeEdges != 0 && physicalX >= _region.X - tolerance && physicalX <= _region.X + _region.Width + tolerance && physicalY >= _region.Y - tolerance && physicalY <= _region.Y + _region.Height + tolerance)
+            {
+                _resizeOrigin = _region; _overlay.CapturePointer(args.Pointer); return;
+            }
+            _resizeEdges = 0;
+            if (!Contains(point)) return;
+            var local = LocalPoint(point);
+            if (Hit(point) is { } hit)
+            {
+                _selectedId = hit.Id;
+                _moving = hit;
+                _moveStart = local;
+                Redraw();
+                _overlay.CapturePointer(args.Pointer);
+                return;
+            }
+            _selectedId = null;
+            if (_tool == CaptureTool.Text) { BeginText(local); return; }
+            _strokeStart = local;
+            _penPoints.Clear(); _penPoints.Add(local);
+            _penLayer = null;
+            _overlay.CapturePointer(args.Pointer);
+            return;
+        }
+        _document.Clear();
+        _selectedId = null;
+        _locked = false;
+        CancelElementDetection();
+        StopSnapMorph();
+        _snapMorph.Reset();
+        _scene.Visibility = Visibility.Collapsed;
+        _start = point;
+        _toolbar.Visibility = Visibility.Collapsed;
+        _overlay.CapturePointer(args.Pointer);
+    }
+
+    private void MoveSelection(object sender, PointerRoutedEventArgs args)
+    {
+        if (_saving) return;
+        var point = args.GetCurrentPoint(_overlay).Position;
+        if (_picking) { PreviewColor(point); return; }
+        if (_selectionMoveStart is { } moveStart)
+        {
+            _region = _selectionMoveOrigin.Moved((point.X - moveStart.X) * Scale, (point.Y - moveStart.Y) * Scale, _frame.Width, _frame.Height);
+            BuildScene(); ShowSelection(); PlaceToolbar();
+        }
+        else if (_resizeEdges != 0)
+        {
+            var left = (_resizeEdges & 1) != 0 ? point.X * Scale : _resizeOrigin.X;
+            var right = (_resizeEdges & 2) != 0 ? point.X * Scale : _resizeOrigin.X + _resizeOrigin.Width;
+            var top = (_resizeEdges & 4) != 0 ? point.Y * Scale : _resizeOrigin.Y;
+            var bottom = (_resizeEdges & 8) != 0 ? point.Y * Scale : _resizeOrigin.Y + _resizeOrigin.Height;
+            var next = CaptureRegion.FromDrag(left, top, right, bottom, _frame.Width, _frame.Height);
+            if (next.IsValid) { var previous = _region; _region = next; _document.Rebase(previous, next); BuildScene(); ShowSelection(); PlaceToolbar(); }
+        }
+        else if (_moving is { } moving)
+        {
+            var local = LocalPoint(point);
+            _movePreview = moving.Moved(local.X - _moveStart.X, local.Y - _moveStart.Y);
+            RequestRedraw();
+        }
+        else if (_strokeStart is { } start)
+        {
+            if (_tool == CaptureTool.Pen) _penPoints.Add(LocalPoint(point));
+            _draft = NewAnnotation(start, LocalPoint(point));
+            RequestRedraw();
+        }
+        else if (_start is { } origin)
+        {
+            if (Math.Abs(point.X - origin.X) >= 3 || Math.Abs(point.Y - origin.Y) >= 3)
+            {
+                ResetScrollSnapState();
+                UpdateSelection(point);
+            }
+        }
+        else if (!_locked)
+        {
+            var threshold = _scrollLevelLocked ? 10.0 : 3.0;
+            if (IsHoverTargetStable(point, threshold)) return;
+            if (_scrollLevelLocked) ResetScrollSnapState();
+            _hasDetectedElementsForPoint = false;
+            _hoverCandidatePoint = null;
+            ScheduleElementDetection(point, retry: false);
+        }
+    }
+
+    private void EndSelection(object sender, PointerRoutedEventArgs args)
+    {
+        if (_saving) return;
+        if (_selectionMoveStart is not null) { _selectionMoveStart = null; _overlay.ReleasePointerCapture(args.Pointer); return; }
+        if (_resizeEdges != 0) { _resizeEdges = 0; _overlay.ReleasePointerCapture(args.Pointer); return; }
+        if (_moving is { } moving)
+        {
+            var local = LocalPoint(args.GetCurrentPoint(_overlay).Position);
+            var moved = moving.Moved(local.X - _moveStart.X, local.Y - _moveStart.Y);
+            _document.Replace(moved);
+            _moving = null;
+            _movePreview = null;
+            _overlay.ReleasePointerCapture(args.Pointer);
+            if (moved == moving) PulseSelected();
+            else Redraw();
+            return;
+        }
+        if (_strokeStart is { } start)
+        {
+            if (_tool == CaptureTool.Pen) _penPoints.Add(LocalPoint(args.GetCurrentPoint(_overlay).Position));
+            var annotation = NewAnnotation(start, LocalPoint(args.GetCurrentPoint(_overlay).Position));
+            _document.Add(annotation);
+            if (annotation.IsValid) _selectedId = annotation.Id;
+            _strokeStart = null;
+            _draft = null;
+            _overlay.ReleasePointerCapture(args.Pointer);
+            Redraw();
+            return;
+        }
+        if (_start is not { } origin) return;
+        var point = args.GetCurrentPoint(_overlay).Position;
+        if (Math.Abs(point.X - origin.X) < 3 && Math.Abs(point.Y - origin.Y) < 3)
+        {
+            var threshold = _scrollLevelLocked ? 10.0 : 3.0;
+            _region = IsHoverTargetStable(point, threshold) && _hoverTarget is { } stable
+                ? LocalRegion(stable.Region)
+                : Snap(point);
+        }
+        else UpdateSelection(point);
+        _start = null;
+        _overlay.ReleasePointerCapture(args.Pointer);
+        if (!_region.IsValid) return;
+        LockSelection();
+    }
+
+    private void LockSelection()
+    {
+        _locked = true;
+        CancelElementDetection();
+        StopSnapMorph();
+        _snapMorph.Reset();
+        ResetScrollSnapState();
+        _element = null;
+        _hoverTarget = null;
+        _hoverCandidatePoint = null;
+        BuildScene();
+        ShowSelection();
+        _toolbar.Visibility = Visibility.Visible;
+        PlaceToolbar();
+        SetTool(CaptureTool.Arrow);
+        if (OcrOnSelection) _ = RecognizeAsync();
+    }
+
+    private void UpdateSelection(Point point)
+    {
+        if (_start is not { } start) return;
+        _region = CaptureRegion.FromDrag(start.X * Scale, start.Y * Scale, point.X * Scale, point.Y * Scale, _frame.Width, _frame.Height);
+        ShowSelection();
+    }
+
+    private static double NowSeconds() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+    private CaptureRegion ScreenBounds => new(_frame.X, _frame.Y, _frame.Width, _frame.Height);
+    private CaptureRegion LocalFullScreen => new(0, 0, _frame.Width, _frame.Height);
+
+    private bool IsHoverTargetStable(Point point, double thresholdDip)
+    {
+        if (_hoverCandidatePoint is not { } candidate || _hoverTarget is not { } target) return false;
+        if (Math.Abs(point.X - candidate.X) > thresholdDip || Math.Abs(point.Y - candidate.Y) > thresholdDip) return false;
+        var screenX = point.X * Scale + _frame.X;
+        var screenY = point.Y * Scale + _frame.Y;
+        return CaptureElementPolicy.Contains(target.Region, screenX, screenY);
+    }
+
+    private void ResetScrollSnapState()
+    {
+        _scrollLevelLocked = false;
+        _pendingScrollSteps = 0;
+        _hoverHierarchy = CaptureSnapHierarchy.Empty;
+        _scrollAccumulator.Reset();
+        _scrollHintTimer?.Stop();
+        if (_scrollHintVisible)
+        {
+            _scrollHintVisible = false;
+            UpdateSelectionChrome();
+        }
+    }
+
+    private void StopSnapMorph()
+    {
+        if (_morphSubscribed)
+        {
+            CompositionTarget.Rendering -= OnSnapMorphRendering;
+            _morphSubscribed = false;
+        }
+        _morphSample = null;
+    }
+
+    private CaptureSnapMorph.Target ToMorphTarget(CaptureSnapTarget target)
+    {
+        var local = LocalRegion(target.Region);
+        var scale = Scale;
+        return new CaptureSnapMorph.Target(
+            local.X / scale,
+            local.Y / scale,
+            local.Width / scale,
+            local.Height / scale,
+            CaptureElementPolicy.CornerRadius(target.Kind));
+    }
+
+    private void CommitHoverTarget(CaptureSnapTarget target, Point? candidatePoint, bool animate)
+    {
+        _hoverTarget = target;
+        _hoverCandidatePoint = candidatePoint;
+        _region = LocalRegion(target.Region);
+        var sample = _snapMorph.SetTarget(ToMorphTarget(target), NowSeconds(), animate && _animationsEnabled);
+        _morphSample = sample;
+        if (!sample.Settled && !_closing)
+        {
+            if (!_morphSubscribed)
+            {
+                _morphSubscribed = true;
+                CompositionTarget.Rendering += OnSnapMorphRendering;
+            }
+        }
+        else if (_morphSubscribed)
+        {
+            CompositionTarget.Rendering -= OnSnapMorphRendering;
+            _morphSubscribed = false;
+        }
+        ShowSelection();
+    }
+
+    private void OnSnapMorphRendering(object? sender, object args)
+    {
+        if (_closing || _locked || _start is not null || _imageMode) { StopSnapMorph(); return; }
+        if (_snapMorph.Evaluate(NowSeconds()) is not { } sample) { StopSnapMorph(); return; }
+        _morphSample = sample;
+        ShowSelection();
+        if (sample.Settled)
+        {
+            CompositionTarget.Rendering -= OnSnapMorphRendering;
+            _morphSubscribed = false;
+        }
+    }
+
+    private void OnOverlayPointerWheelChanged(object sender, PointerRoutedEventArgs args)
+    {
+        if (_imageMode || _closing || _saving || _locked || _start is not null || _picking) return;
+        var pointerPoint = args.GetCurrentPoint(_overlay);
+        var delta = pointerPoint.Properties.MouseWheelDelta;
+        args.Handled = true;
+        var steps = _scrollAccumulator.Consume(delta, NowSeconds());
+        if (steps == 0) return;
+
+        CancelElementDetection();
+        var point = pointerPoint.Position;
+        var x = point.X * Scale + _frame.X;
+        var y = point.Y * Scale + _frame.Y;
+        var window = CaptureElementPolicy.WindowAt(_windows, x, y);
+
+        if (_hoverHierarchy.Count == 0)
+        {
+            var childRegions = window is not null ? CaptureElementPolicy.ChildRegions(window, x, y) : Array.Empty<CaptureRegion>();
+            _hoverHierarchy = CaptureSnapHierarchy.Build([], _element, childRegions, window?.Bounds, ScreenBounds);
+        }
+
+        if (steps < 0 && !_hasDetectedElementsForPoint && window is not null)
+        {
+            _pendingScrollSteps = steps;
+            _scrollLevelLocked = true;
+            _hoverCandidatePoint = point;
+            ScheduleElementDetection(point, retry: false, immediate: true);
+        }
+
+        _hoverHierarchy.Step(steps);
+        _scrollLevelLocked = true;
+        _scrollHintVisible = true;
+        _scrollHintTimer?.Restart();
+        if (_hoverHierarchy.Current is { } current)
+            CommitHoverTarget(current, point, animate: true);
+    }
+
+    /// <summary>
+    /// 悬停 / 单击的吸附结果：已识别到且仍在指针下的界面元素，其次是最深的子窗口，再次是整个窗口，都没有就是整屏。
+    /// 子窗口和窗口来自截图前的快照，同步就能算出来；元素要跨进程查，停下后按设置的延迟在后台识别（见 <see cref="DetectElement"/>）。
+    /// </summary>
+    private CaptureRegion Snap(Point point)
+    {
+        var x = point.X * Scale + _frame.X;
+        var y = point.Y * Scale + _frame.Y;
+        var window = CaptureElementPolicy.WindowAt(_windows, x, y);
+        if (_element is { } element && (window is null || window.Handle != _elementWindow || !CaptureElementPolicy.Contains(element, x, y))) _element = null;
+        var childRegion = window is not null ? CaptureElementPolicy.DeepestChild(window, x, y).Region : null;
+        var resolved = CaptureElementPolicy.ResolveTarget(_element, childRegion, window?.Bounds, ScreenBounds);
+        return LocalRegion(resolved.Region);
+    }
+
+    private CaptureRegion LocalRegion(CaptureRegion region) =>
+        CaptureRegion.FromDrag(region.X - _frame.X, region.Y - _frame.Y, region.X + region.Width - _frame.X, region.Y + region.Height - _frame.Y, _frame.Width, _frame.Height);
+
+    /// <summary>指针停下指定延迟后再识别（默认 140ms，与 mac 相同）；没识别到时同一位置 1.5 秒后再试一次，给 Chromium / Electron 建无障碍树的时间。</summary>
+    private void ScheduleElementDetection(Point point, bool retry, bool immediate = false)
+    {
+        _detectGeneration++;
+        _detectPoint = point;
+        _detectRetry = retry;
+        if (_imageMode || _closing) return;
+        var delayMs = immediate ? 0 : retry ? 1500 : CaptureElementPolicy.ClampSnapDelayMs(_settings.Current.ScreenshotElementSnapDelayMs);
+        _detectTimer ??= Timer(TimeSpan.FromMilliseconds(delayMs), DetectElement);
+        _detectTimer.Stop();
+        _detectTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+        _detectTimer.Start();
+    }
+
+    private void CancelElementDetection()
+    {
+        _detectGeneration++;
+        _detectTimer?.Stop();
+    }
+
+    /// <summary>识别在后台线程做，这里只等结果；指针动过、开始拖动或窗口关了，结果就丢掉。识别失败只是退回子窗口 / 窗口 / 全屏吸附。</summary>
+    private async void DetectElement()
+    {
+        try
+        {
+            if (_closing || _locked || _start is not null) return;
+            var generation = _detectGeneration;
+            var point = _detectPoint;
+            var retry = _detectRetry;
+            var x = point.X * Scale + _frame.X;
+            var y = point.Y * Scale + _frame.Y;
+            if (CaptureElementPolicy.WindowAt(_windows, x, y) is not { } window)
+            {
+                _element = null;
+                _elementWindow = 0;
+                _hasDetectedElementsForPoint = true;
+                _pendingScrollSteps = 0;
+                _hoverHierarchy = CaptureSnapHierarchy.Build([], null, [], null, ScreenBounds);
+                CommitHoverTarget(_hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(null, null, null, ScreenBounds), point, animate: true);
+                return;
+            }
+            var deepest = CaptureElementPolicy.DeepestChild(window, x, y);
+            var childRegions = CaptureElementPolicy.ChildRegions(window, x, y);
+            var detection = await CaptureElementDetector.Shared.DetectCandidatesAsync(new CaptureElementRequest(window.Handle, deepest.Handle != 0 ? deepest.Handle : window.Handle, window.ProcessId, window.Bounds, (int)x, (int)y));
+            if (_closing || _locked || _start is not null || generation != _detectGeneration) return;
+            _element = detection.Preferred;
+            _elementWindow = window.Handle;
+            _hasDetectedElementsForPoint = true;
+            _hoverHierarchy = CaptureSnapHierarchy.Build(detection.Candidates, detection.Preferred, childRegions, window.Bounds, ScreenBounds);
+            if (_pendingScrollSteps != 0)
+            {
+                _hoverHierarchy.Step(_pendingScrollSteps);
+                _pendingScrollSteps = 0;
+            }
+            var resolved = _hoverHierarchy.Current ?? CaptureElementPolicy.ResolveTarget(detection.Preferred, deepest.Region, window.Bounds, ScreenBounds);
+            CommitHoverTarget(resolved, point, animate: true);
+            if (detection.Preferred is null && !retry && !_scrollLevelLocked) ScheduleElementDetection(point, retry: true);
+        }
+        catch (Exception error) { Log.Error("截图元素吸附失败", error); }
+    }
+
+    private bool Contains(Point point) => point.X * Scale >= _region.X && point.X * Scale <= _region.X + _region.Width && point.Y * Scale >= _region.Y && point.Y * Scale <= _region.Y + _region.Height;
+    private CapturePoint LocalPoint(Point point) => CapturePoint.Inside(point.X * Scale - _region.X, point.Y * Scale - _region.Y, _region.Width, _region.Height);
+
+    private void ShowSelection()
+    {
+        if (!_locked && !_imageMode && _morphSample is { } morph)
+        {
+            Canvas.SetLeft(_selection, morph.X);
+            Canvas.SetTop(_selection, morph.Y);
+            _selection.Width = morph.Width;
+            _selection.Height = morph.Height;
+            _selection.Visibility = Visibility.Visible;
+            UpdateSelectionChrome();
+            return;
+        }
+        Canvas.SetLeft(_selection, _region.X / Scale);
+        Canvas.SetTop(_selection, _region.Y / Scale);
+        _selection.Width = _region.Width / Scale;
+        _selection.Height = _region.Height / Scale;
+        _selection.Visibility = _region.IsValid && !_imageMode ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSelectionChrome();
+    }
+
+    private void BuildScene()
+    {
+        var width = _region.Width / Scale;
+        var height = _region.Height / Scale;
+        _scene.Children.Clear();
+        _scene.Width = width;
+        _scene.Height = height;
+        _scene.Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) };
+        var image = new Image { Source = _background, Width = _frame.Width / Scale, Height = _frame.Height / Scale, Stretch = Stretch.Fill };
+        Canvas.SetLeft(image, -_region.X / Scale);
+        Canvas.SetTop(image, -_region.Y / Scale);
+        _scene.Children.Add(image);
+        _annotations.Width = width;
+        _annotations.Height = height;
+        _scene.Children.Add(_annotations);
+        Canvas.SetLeft(_scene, _region.X / Scale);
+        Canvas.SetTop(_scene, _region.Y / Scale);
+        _scene.Visibility = Visibility.Visible;
+        Redraw();
+    }
+
+    /// <summary>
+    /// 与 mac ScreenshotToolbarLayout 相同：宽度取选区宽和 720 中较大者、不超过屏幕宽减两侧 12，
+    /// 水平居中对齐选区并夹在屏幕内，竖直中心在选区（含边距）下方 48，最低到离屏幕底边 52。
+    /// </summary>
+    private void PlaceToolbar()
+    {
+        if (!_locked || _imageMode || _overlay.ActualWidth == 0) return;
+        var screenWidth = _overlay.ActualWidth;
+        var screenHeight = _overlay.ActualHeight;
+        var left = _region.X / Scale;
+        var width = _region.Width / Scale;
+        var bottom = (_region.Y + _region.Height) / Scale;
+        var toolbarWidth = Math.Min(Math.Max(width, ToolbarMinimumWidth), Math.Max(1, screenWidth - ScreenMargin * 2));
+        // mac 的选项字号是 8pt，Windows 最小 10，第二行可能比 720 宽：按内容撑开，居中位置用实际宽度算。
+        _toolbar.MinWidth = toolbarWidth;
+        toolbarWidth = Math.Max(toolbarWidth, _toolbar.ActualWidth);
+        var half = toolbarWidth / 2;
+        var centerX = ScreenMargin + half <= screenWidth - ScreenMargin - half
+            ? Math.Clamp(left + width / 2, ScreenMargin + half, screenWidth - ScreenMargin - half)
+            : screenWidth / 2;
+        var centerY = Math.Min(bottom + PreviewPadding + 48, screenHeight - 52);
+        Canvas.SetLeft(_toolbar, centerX - half);
+        Canvas.SetTop(_toolbar, Math.Max(0, centerY - _toolbar.ActualHeight / 2));
+        if (_recordPanel is not null) PlaceRecordPanel();
+    }
+
+    private void PlaceInstructions()
+    {
+        if (_instructions is null || _imageMode) return;
+        Canvas.SetLeft(_instructions, (_overlay.ActualWidth - _instructions.ActualWidth) / 2);
+        Canvas.SetTop(_instructions, _overlay.ActualHeight - 40 - _instructions.ActualHeight / 2);
+    }
+
+    /// <summary>
+    /// 标注图层按标注缓存，拖动或画新标注时只重建变化的那一层。以前每次指针移动都把全部标注（含上千个马赛克方块）
+    /// 删掉重建，标注一多就跟不上手（用户反馈连续标注卡顿）。图层的坐标依赖选区和缩放，这两者一变就整体重建。
+    /// </summary>
+    private readonly Dictionary<CaptureAnnotation, Canvas> _layers = new(ReferenceEqualityComparer.Instance);
+    private (CaptureRegion Region, double Scale) _layerContext;
+    /// <summary>正在画的画笔：每帧只追加新点，不重建整条折线。</summary>
+    private Canvas? _penLayer;
+    private Polyline? _penLine;
+    private int _penCount;
+    private bool _redrawPending;
+
+    /// <summary>拖动中的重绘合并到下一帧做一次；高回报率鼠标一帧会来好几次移动事件。</summary>
+    private void RequestRedraw()
+    {
+        if (_redrawPending) return;
+        _redrawPending = true;
+        CompositionTarget.Rendering += RedrawOnRendering;
+    }
+
+    private void RedrawOnRendering(object? sender, object args)
+    {
+        CompositionTarget.Rendering -= RedrawOnRendering;
+        if (_redrawPending && !_closing) Redraw();
+    }
+
+    /// <summary>所有图形共用这一层，复制、保存和钉图不会漏掉标注。</summary>
+    private void Redraw()
+    {
+        _redrawPending = false;
+        var context = (_region, Scale);
+        if (context != _layerContext) { _layers.Clear(); _penLayer = null; _layerContext = context; }
+        _selectedLayer = null;
+        if (_selectedId is { } selected && !_document.Annotations.Any(annotation => annotation.Id == selected)) _selectedId = null;
+        var wanted = new List<Canvas>(_document.Annotations.Count + 1);
+        var used = new HashSet<CaptureAnnotation>(ReferenceEqualityComparer.Instance);
+        foreach (var annotation in _document.Annotations)
+        {
+            if (_editing?.Id == annotation.Id) continue;
+            if (_movePreview is { } preview && preview.Id == annotation.Id) { wanted.Add(Select(preview, Draw(preview))); continue; }
+            used.Add(annotation);
+            if (!_layers.TryGetValue(annotation, out var layer)) _layers[annotation] = layer = Draw(annotation);
+            wanted.Add(Select(annotation, layer));
+        }
+        if (_draft is { } draft) wanted.Add(Select(draft, DraftLayer(draft)));
+        else _penLayer = null;
+        foreach (var stale in _layers.Keys.Where(annotation => !used.Contains(annotation)).ToList()) _layers.Remove(stale);
+        // 只换掉从第一处不同开始的那一段；画新标注时只有最后一层在变。
+        var children = _annotations.Children;
+        var same = 0;
+        while (same < wanted.Count && same < children.Count && ReferenceEquals(children[same], wanted[same])) same++;
+        while (children.Count > same) children.RemoveAt(children.Count - 1);
+        for (var index = same; index < wanted.Count; index++) children.Add(wanted[index]);
+        _undoButton.Enabled = _document.CanUndo;
+        _redoButton.Enabled = _document.CanRedo;
+    }
+
+    private Canvas Select(CaptureAnnotation annotation, Canvas layer)
+    {
+        if (annotation.Id == _selectedId) _selectedLayer = layer;
+        return layer;
+    }
+
+    private Canvas DraftLayer(CaptureAnnotation draft)
+    {
+        var pen = draft.Tool == CaptureTool.Pen && draft.LineStyle != "wavy";
+        if (pen && _penLayer is not null && _penLine is not null && _penCount <= draft.Points.Length)
+        {
+            var width = _region.Width / Scale;
+            var height = _region.Height / Scale;
+            for (var index = _penCount; index < draft.Points.Length; index++)
+                _penLine.Points.Add(new Point(draft.Points[index].X * width, draft.Points[index].Y * height));
+            _penCount = draft.Points.Length;
+            return _penLayer;
+        }
+        var layer = Draw(draft);
+        _penLayer = pen ? layer : null;
+        _penLine = pen ? layer.Children.OfType<Polyline>().FirstOrDefault() : null;
+        _penCount = draft.Points.Length;
+        return layer;
+    }
+
+    private Canvas Draw(CaptureAnnotation annotation)
+    {
+        var width = _region.Width / Scale;
+        var height = _region.Height / Scale;
+        var startX = annotation.Start.X * width;
+        var startY = annotation.Start.Y * height;
+        var endX = annotation.End.X * width;
+        var endY = annotation.End.Y * height;
+        var brush = Palette.Brush(Palette.AnnotationColor(annotation.Color));
+        var size = annotation.Size / Scale;
+        var layer = new Canvas { Width = width, Height = height };
+        if (annotation.Tool == CaptureTool.Text)
+        {
+            var text = CaptureTextLayout.Visual(annotation, Math.Max(1, endX - startX), size, brush);
+            Canvas.SetLeft(text, startX);
+            Canvas.SetTop(text, startY);
+            layer.Children.Add(text);
+        }
+        else if (annotation.Tool == CaptureTool.Mosaic)
+        {
+            DrawMosaic(annotation, layer);
+        }
+        else if (annotation.Tool == CaptureTool.Pen || annotation.Tool == CaptureTool.Line && annotation.LineStyle == "wavy")
+        {
+            var stroke = new Polyline { Stroke = brush, StrokeThickness = size, StrokeLineJoin = PenLineJoin.Round };
+            if (annotation.LineStyle == "dashed") stroke.StrokeDashArray = new DoubleCollection { 4, 3 };
+            var points = annotation.Tool == CaptureTool.Pen ? annotation.Points : Enumerable.Range(0, 65).Select(index => new CapturePoint(annotation.Start.X + (annotation.End.X - annotation.Start.X) * index / 64, annotation.Start.Y + (annotation.End.Y - annotation.Start.Y) * index / 64)).ToArray();
+            for (var index = 0; index < points.Length; index++)
+            {
+                var wave = annotation.LineStyle == "wavy" ? Math.Sin(index * Math.PI / 2) * size * 1.2 : 0;
+                var deltaX = endX - startX; var deltaY = endY - startY; var length = Math.Max(1, Math.Sqrt(deltaX * deltaX + deltaY * deltaY));
+                stroke.Points.Add(new Point(points[index].X * width - deltaY / length * wave, points[index].Y * height + deltaX / length * wave));
+            }
+            layer.Children.Add(stroke);
+        }
+        else if (annotation.Tool == CaptureTool.Rectangle)
+        {
+            var radius = annotation.RectangleRadius(_region.Width, _region.Height) / Scale;
+            var rectangle = new Rectangle { Width = Math.Abs(endX - startX), Height = Math.Abs(endY - startY), RadiusX = radius, RadiusY = radius, Stroke = brush, StrokeThickness = size };
+            Canvas.SetLeft(rectangle, Math.Min(startX, endX));
+            Canvas.SetTop(rectangle, Math.Min(startY, endY));
+            layer.Children.Add(rectangle);
+        }
+        else
+        {
+            var shaftX = endX;
+            var shaftY = endY;
+            var arrow = annotation;
+            if (annotation.Tool == CaptureTool.Arrow && annotation.Curvature != 0)
+            {
+                var tangent = annotation.CurvePoints()[^2];
+                var deltaX = (annotation.End.X - tangent.X) * _region.Width;
+                var deltaY = (annotation.End.Y - tangent.Y) * _region.Height;
+                var tangentLength = Math.Max(0.001, Math.Sqrt(deltaX * deltaX + deltaY * deltaY));
+                var chord = Math.Sqrt(Math.Pow(endX - startX, 2) + Math.Pow(endY - startY, 2)) * Scale;
+                arrow = annotation with { Start = new(annotation.End.X - deltaX / tangentLength * chord / _region.Width, annotation.End.Y - deltaY / tangentLength * chord / _region.Height) };
+            }
+            if (annotation.Tool == CaptureTool.Arrow && arrow.ArrowHead(_region.Width, _region.Height) is { } head)
+            {
+                var triangle = new Polygon { Fill = brush };
+                triangle.Points.Add(new Point(endX, endY));
+                triangle.Points.Add(new Point(head.Left.X / Scale, head.Left.Y / Scale));
+                triangle.Points.Add(new Point(head.Right.X / Scale, head.Right.Y / Scale));
+                layer.Children.Add(triangle);
+                shaftX = head.Shaft.X / Scale;
+                shaftY = head.Shaft.Y / Scale;
+            }
+            if (annotation.Tool == CaptureTool.Arrow && annotation.Curvature != 0)
+            {
+                var curve = new Polyline { Stroke = brush, StrokeThickness = size };
+                foreach (var point in annotation.CurvePoints()) curve.Points.Add(new(point.X * width, point.Y * height));
+                layer.Children.Add(curve);
+            }
+            else
+            {
+                var line = new Line { X1 = startX, Y1 = startY, X2 = shaftX, Y2 = shaftY, Stroke = brush, StrokeThickness = size };
+                if (annotation.LineStyle == "dashed") line.StrokeDashArray = new DoubleCollection { 4, 3 }; layer.Children.Add(line);
+            }
+        }
+        if (annotation.Tool != CaptureTool.Text && annotation.SequenceNumber is not null) DrawBadge(annotation, layer);
+        return layer;
+    }
+
+    private async void OnKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        try
+        {
+            if (_closing) return;
+            if (_saving) { args.Handled = true; return; }
+            var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
+            var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+            if (_picking)
+            {
+                if (args.Key == VirtualKey.Escape) { _picking = false; _loupe.Visibility = Visibility.Collapsed; RefreshToolButtons(); ShowSelection(); }
+                else if (args.Key == VirtualKey.Shift) _colorFormat = (_colorFormat + 1) % 3;
+                args.Handled = true;
+                return;
+            }
+            var focused = _root.XamlRoot is { } xamlRoot ? FocusManager.GetFocusedElement(xamlRoot) : null;
+            if (focused is TextBox focusedText && focusedText != _text || focused is ComboBox or NumberBox) return;
+            if (_text.Visibility == Visibility.Visible)
+            {
+                if (_composing) return;
+                if (args.KeyStatus.WasKeyDown && args.Key is VirtualKey.Enter or VirtualKey.Escape) { args.Handled = true; return; }
+                if (args.Key == VirtualKey.Escape) { CancelText(); args.Handled = true; }
+                else if (args.Key == VirtualKey.Enter && !shift) { if (CommitText()) _overlay.Focus(FocusState.Programmatic); args.Handled = true; }
+                return;
+            }
+            if (args.KeyStatus.WasKeyDown && args.Key is VirtualKey.Enter or VirtualKey.Escape) { args.Handled = true; return; }
+            if (_recordPanel is not null && args.Key is VirtualKey.Escape or VirtualKey.Enter)
+            {
+                args.Handled = true;
+                if (args.Key == VirtualKey.Escape) CloseRecordSettings();
+                else await StartRecordingAsync();
+                return;
+            }
+            // 设置里的面板内快捷键（mac pin / copy / previous·nextScreenshotRegion），优先于工具键。
+            var code = (uint)args.Key;
+            var alt = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(CoreVirtualKeyStates.Down);
+            var windows = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.LeftWindows).HasFlag(CoreVirtualKeyStates.Down)
+                || Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.RightWindows).HasFlag(CoreVirtualKeyStates.Down);
+            var modifiers = (ctrl ? Core.Settings.HotKey.ModControl : 0) | (alt ? Core.Settings.HotKey.ModAlt : 0) | (shift ? Core.Settings.HotKey.ModShift : 0) | (windows ? Core.Settings.HotKey.ModWin : 0);
+            var hotKeys = _settings.Current;
+            if (hotKeys.CopyHotKey.Matches(code, modifiers)) { args.Handled = true; await CompleteAsync("copy"); return; }
+            if (hotKeys.PinHotKey.Matches(code, modifiers)) { args.Handled = true; await CompleteAsync("pin"); return; }
+            if (hotKeys.PreviousRegionHotKey.Matches(code, modifiers)) { args.Handled = true; await RestoreMemoryAsync(-1); return; }
+            if (hotKeys.NextRegionHotKey.Matches(code, modifiers)) { args.Handled = true; await RestoreMemoryAsync(1); return; }
+            switch (args.Key)
+            {
+                case VirtualKey.Escape: args.Handled = true; _finish(); break;
+                case VirtualKey.Enter:
+                    args.Handled = true;
+                    if (!_locked && !_imageMode)
+                    {
+                        if (!_region.IsValid) _region = LocalFullScreen;
+                        LockSelection();
+                    }
+                    else
+                    {
+                        await CompleteAsync("copy");
+                    }
+                    break;
+                case VirtualKey.S when ctrl: args.Handled = true; await CompleteAsync("save"); break;
+                case VirtualKey.Z when ctrl && !shift: args.Handled = true; _document.Undo(); Redraw(); break;
+                case VirtualKey.Y when ctrl:
+                case VirtualKey.Z when ctrl && shift: args.Handled = true; _document.Redo(); Redraw(); break;
+                case VirtualKey.Delete:
+                case VirtualKey.Back: args.Handled = true; DeleteSelected(); break;
+                case VirtualKey.L when !ctrl: args.Handled = true; SetTool(CaptureTool.Line); break;
+                case VirtualKey.R when !ctrl: args.Handled = true; SetTool(CaptureTool.Rectangle); break;
+                case VirtualKey.A when !ctrl: args.Handled = true; SetTool(CaptureTool.Arrow); break;
+                case VirtualKey.T when !ctrl: args.Handled = true; SetTool(CaptureTool.Text); break;
+                case VirtualKey.B when !ctrl: args.Handled = true; SetTool(CaptureTool.Pen); break;
+                case VirtualKey.M when !ctrl: args.Handled = true; SetTool(CaptureTool.Mosaic); break;
+                default: return;
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Error("截图快捷键处理失败", error);
+            if (!_closing) _hint.Text = L("操作失败，请重试", "Action failed. Please try again.");
+        }
+    }
+
+    private async Task CompleteAsync(string action)
+    {
+        if (_closing || _saving || !_locked || !_region.IsValid || _frame.Pixels.Length == 0) return;
+        if (!CommitText()) return;
+        _saving = true;
+        _toolbar.IsHitTestVisible = false;
+        try
+        {
+            FlushPendingSettings();
+            if (_selectedLayer is not null)
+            {
+                var visual = ElementCompositionPreview.GetElementVisual(_selectedLayer);
+                visual.StopAnimation("Opacity");
+                visual.Opacity = 1;
+            }
+            var png = _document.Annotations.Count == 0
+                ? await _frame.PngAsync(_region)
+                : await ImageRendering.PngAsync(_scene, _region.Width, _region.Height);
+            if (_closing) return;
+            if (!_imageMode && _settings.Current.ScreenshotMemory && _frame.Pixels.Length > 0)
+            {
+                try
+                {
+                    var fullPng = await _frame.PngAsync(new(0, 0, _frame.Width, _frame.Height));
+                    if (_closing) return;
+                    var snapshot = new Services.CaptureSnapshot(DisplayKey, _region, _document.Annotations.ToArray(), "");
+                    await Task.Run(() => Services.CaptureMemory.Save(snapshot, fullPng));
+                }
+                catch (Exception error) { Log.Error("保存截图记忆失败", error); }
+            }
+            if (_closing) return;
+            png = await ApplyOutputAsync(png, forPin: action == "pin");
+            if (_closing) return;
+            if (action == "save")
+            {
+                if (!await ImageRendering.SaveAsAsync(png, Win32Interop.GetWindowFromWindowId(AppWindow.Id))) return;
+            }
+            else if (action == "pin") await _pin(png, _outputRadius);
+            else await _copy(png);
+            if (_closing) return;
+            _finish();
+            if (action == "save") _notice(L("截图已保存。", "Screenshot saved."));
+        }
+        catch (Exception error)
+        {
+            Log.Error("完成截图失败", error);
+            if (!_closing) _hint.Text = L("无法完成截图，请重试或按 Esc 取消", "Unable to finish screenshot. Retry or press Esc to cancel.");
+        }
+        finally
+        {
+            _saving = false;
+            if (!_closing) _toolbar.IsHitTestVisible = true;
+        }
+    }
+
+    private CaptureAnnotation NewAnnotation(CapturePoint start, CapturePoint end)
+    {
+        if (_tool == CaptureTool.Pen && _penPoints.Count > 0)
+        {
+            start = new(_penPoints.Min(point => point.X), _penPoints.Min(point => point.Y));
+            end = new(_penPoints.Max(point => point.X), _penPoints.Max(point => point.Y));
+        }
+        var size = _tool == CaptureTool.Mosaic ? _mosaicBlock / 4 : _size; // DrawMosaic 的格子边长是线宽的 4 倍
+        return new(_tool, start, end, _color, size * Scale, SequenceNumber: _numbered && _tool is CaptureTool.Line or CaptureTool.Rectangle or CaptureTool.Arrow ? _document.NextNumber : null, CornerRadius: _cornerRadius * Scale)
+        { Points = _tool == CaptureTool.Pen ? _penPoints.ToArray() : [], LineStyle = _tool is CaptureTool.Line or CaptureTool.Pen ? _lineStyle : "solid", Curvature = _tool == CaptureTool.Arrow && _curved ? 0.3 : 0 };
+    }
+
+    private CaptureAnnotation? Hit(Point point)
+    {
+        var local = new CapturePoint((point.X * Scale - _region.X) / _region.Width, (point.Y * Scale - _region.Y) / _region.Height);
+        return _document.Annotations.LastOrDefault(annotation => annotation.Hits(local, _region.Width, _region.Height, 4 * Scale));
+    }
+
+    private void DeleteSelected()
+    {
+        if (!CommitText() || _selectedId is not { } selected) return;
+        _document.Delete(selected, _settings.Current.ScreenshotRenumber);
+        _selectedId = null;
+        Redraw();
+    }
+
+    private void FlushPendingSettings()
+    {
+        if (_toolSizesDirty) SaveToolSizes();
+        if (_annotationPrefsDirty) SaveAnnotationPreferences();
+        if (_outputStyleDirty) SaveOutputStyle();
+    }
+
+    private void SaveAnnotationPreferences()
+    {
+        _annotationPrefsDirty = false;
+        try { _settings.Update(settings => settings with { ScreenshotNumberedAnnotations = _numbered, ScreenshotRectangleCornerRadius = _cornerRadius }); }
+        catch (Exception error)
+        {
+            Log.Error("保存截图标注偏好失败", error);
+            if (!_closing) _hint.Text = L("无法保存截图偏好，本次截图仍可继续", "Could not save screenshot preferences; you can continue.");
+        }
+    }
+
+    private void SaveToolSizes()
+    {
+        _toolSizesDirty = false;
+        try
+        {
+            var sizes = System.Text.Json.Nodes.JsonNode.Parse(_settings.Current.ScreenshotSizesByDisplay) as System.Text.Json.Nodes.JsonObject ?? new();
+            sizes[DisplayKey] = new System.Text.Json.Nodes.JsonObject { ["stroke"] = _size, ["text"] = _textSize };
+            var json = System.Text.Json.JsonSerializer.Serialize(sizes, Services.CaptureMemoryJson.Default.JsonObject);
+            _settings.Update(settings => settings with { ScreenshotStrokeSize = _size, ScreenshotTextSize = _textSize, ScreenshotSizesByDisplay = json });
+        }
+        catch (Exception error) { Log.Error("保存标注尺寸失败", error); }
+    }
+
+    private void SaveOutputStyle()
+    {
+        _outputStyleDirty = false;
+        try { _settings.Update(settings => settings with { ScreenshotOutputRadius = _outputRadius, ScreenshotPadding = _outputPadding, ScreenshotShadow = _outputShadow }); }
+        catch (Exception error)
+        {
+            Log.Error("保存截图样式失败", error);
+            if (!_closing) _hint.Text = L("无法保存截图样式，本次截图仍可继续", "Could not save screenshot style; you can continue.");
+        }
+    }
+}

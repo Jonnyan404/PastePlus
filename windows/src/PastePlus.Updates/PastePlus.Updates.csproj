@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 自动更新：Velopack + Ed25519 Feed 签名。与平台无关，可以在 macOS 上编译和测试。 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" />
+    <PackageReference Include="Velopack" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PastePlus.Core\PastePlus.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="PastePlus.Core.Localization.AppLocalization" Static="true" />
+  </ItemGroup>
+</Project>

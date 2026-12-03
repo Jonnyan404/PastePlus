@@ -1,0 +1,55 @@
+namespace PastePlus.Core.Models;
+
+public enum ClipboardKind
+{
+    Text,
+    Link,
+    Image,
+    File,
+}
+
+public static class ClipboardKindNames
+{
+    // 数据库里存小写字符串，与 mac 版保持一致。
+    public static string ToStorage(this ClipboardKind kind) => kind switch
+    {
+        ClipboardKind.Text => "text",
+        ClipboardKind.Link => "link",
+        ClipboardKind.Image => "image",
+        ClipboardKind.File => "file",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
+
+    public static ClipboardKind FromStorage(string value) => value switch
+    {
+        "link" => ClipboardKind.Link,
+        "image" => ClipboardKind.Image,
+        "file" => ClipboardKind.File,
+        _ => ClipboardKind.Text,
+    };
+}
+
+/// <summary>一条剪贴板历史。字段与 mac 版 ClipboardRecord 一一对应。</summary>
+/// <remarks>
+/// record 是“值语义”的类：自动生成相等比较，修改时用 <c>record with { ... }</c> 得到新对象。
+/// </remarks>
+public sealed record ClipboardRecord
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public required ClipboardKind Kind { get; init; }
+    public required string Preview { get; init; }
+    public string? Text { get; init; }
+    public string? UrlString { get; init; }
+    /// <summary>相对 Images 目录的文件名。</summary>
+    public string? ImagePath { get; init; }
+    public string? SourceName { get; init; }
+    /// <summary>来源应用的唯一标识：Windows 上是 exe 完整路径。</summary>
+    public string? SourceBundle { get; init; }
+    public required string ContentHash { get; init; }
+    public required DateTimeOffset CreatedAt { get; init; }
+    public DateTimeOffset? LastUsedAt { get; init; }
+    public DateTimeOffset? FavoritedAt { get; init; }
+
+    public bool IsFavorite => FavoritedAt is not null;
+    public string[] FilePaths => Kind == ClipboardKind.File ? (Text ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries) : [];
+}

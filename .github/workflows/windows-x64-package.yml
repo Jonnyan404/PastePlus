@@ -1,0 +1,207 @@
+name: Windows x64 package
+
+on:
+  push:
+    branches: [main]
+    # 推送 windows-vX.Y.Z 标签即发布 Windows 版 GitHub Release；标签推送不受下面的 paths 限制。
+    tags: ['windows-v*']
+    paths:
+      - windows/**
+      - '!windows/**/*.md'
+      - .github/workflows/windows-x64-package.yml
+  workflow_dispatch:
+    inputs:
+      test_package_draft:
+        description: '把同版本测试包保存到私有草稿 Release（绕过 Actions 产物配额，不发布）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      # CI 冒烟与回归测试会持续运行超过 30 秒，跳过后台检查以免临时 runner 污染正式更新源统计。
+      PASTEPLUS_DISABLE_UPDATES: '1'
+    permissions:
+      contents: write # 标签构建在这个任务里创建 GitHub Release
+      actions: write # 删除旧产物（见 Prune older artifacts）
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release tag matches windows/VERSION
+        if: startsWith(github.ref, 'refs/tags/windows-v')
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ('${{ github.ref_name }}' -ne "windows-v$version") { throw "标签 ${{ github.ref_name }} 与 windows/VERSION $version 不一致" }
+          if (-not (Test-Path "../docs/release-notes/windows/$version.html")) { throw "缺少 docs/release-notes/windows/$version.html" }
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test and publish x64 Native AOT
+        run: ./scripts/build.ps1 -Arch x64
+      - name: Verify native media paths
+        run: |
+          dotnet publish tools/PastePlus.MediaChecks -c Release -r win-x64 -o media-checks
+          if ($LASTEXITCODE -ne 0) { throw '媒体检查编译失败' }
+          ./media-checks/PastePlus.MediaChecks.exe
+          if ($LASTEXITCODE -ne 0) { throw '媒体检查失败' }
+      - name: Package x64 installer and portable app
+        run: |
+          dotnet tool install --global vpk --version 1.2.161
+          if ($LASTEXITCODE -ne 0) { throw '安装 vpk 失败' }
+          $version = (Get-Content VERSION -Raw).Trim()
+          # 版本说明写进更新包，客户端检查到新版本时显示（与 GitHub Release 同一份内容）。
+          # Python 在 Windows 上默认按 cp1252 输出，PowerShell 也按控制台代码页解码：两边都改成 UTF-8。
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          python -I -X utf8 scripts/release-notes-to-markdown.py "../docs/release-notes/windows/$version.html" | Set-Content notes.md -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw "缺少版本说明 docs/release-notes/windows/$version.html" }
+          vpk pack --packId PastePlus --packVersion $version --packTitle PastePlus --packDir publish/win-x64 --mainExe PastePlus.exe --icon src/PastePlus.App/Assets/PastePlus.ico --outputDir releases/win --runtime win-x64 --channel win --delta None --releaseNotes notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'x64 打包失败' }
+          foreach ($name in @('PastePlus-win-Setup.exe', 'PastePlus-win-Portable.zip')) {
+            if (-not (Test-Path "releases/win/$name")) { throw "缺少产物 $name" }
+          }
+          # 可选择安装位置的安装程序：内嵌上面的 Velopack Setup.exe，选好位置后用 --installto 安装。
+          $setup = (Resolve-Path releases/win/PastePlus-win-Setup.exe).Path
+          dotnet publish src/PastePlus.Installer -c Release -r win-x64 "-p:VelopackSetup=$setup" -o installer
+          if ($LASTEXITCODE -ne 0) { throw '安装程序编译失败' }
+          Copy-Item installer/PastePlus-Setup.exe releases/win/PastePlus-win-Installer.exe
+          Get-ChildItem releases/win -File | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash )  $($_.Name)" } | Set-Content releases/win/SHA256.txt
+          "Version: $version`nCommit: $env:GITHUB_SHA`nArchitecture: win-x64" | Set-Content releases/win/BUILD.txt
+      - name: Smoke test install location and first launch
+        run: |
+          # 静默安装到指定的程序 / 数据位置，再确认 PastePlus 能正常启动（0.9.2 发布后才发现启动即崩溃）。
+          $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
+          $app = Join-Path $root 'App'
+          $data = Join-Path $root 'Data'
+          # 不用 -Wait：它会连 Velopack 装完后启动的 PastePlus 一起等，永远等不到。
+          $installer = Start-Process releases/win/PastePlus-win-Installer.exe -ArgumentList '--silent', '--installto', $app, '--datadir', $data -PassThru
+          if (-not $installer.WaitForExit(300000)) { throw '安装程序超时' }
+          Get-Content (Join-Path ([IO.Path]::GetTempPath()) 'PastePlus-Setup.log') -ErrorAction SilentlyContinue
+          if ($installer.ExitCode -ne 0) { throw "安装程序退出代码 $($installer.ExitCode)" }
+          if (-not (Test-Path (Join-Path $app 'current/PastePlus.exe'))) { throw "没有安装到 $app" }
+          $configured = (Get-ItemProperty HKCU:/Software/PastePlus).DataDirectory
+          if ($configured -ne $data) { throw "数据位置没有记下：$configured" }
+          Start-Sleep -Seconds 5
+          if (-not (Get-Process PastePlus -ErrorAction SilentlyContinue)) { Start-Process (Join-Path $app 'current/PastePlus.exe') }
+          Start-Sleep -Seconds 20
+          $log = Get-ChildItem (Join-Path $data 'Logs') -Filter 'pasteplus-*.log' -ErrorAction SilentlyContinue | Get-Content -Raw
+          $log
+          $running = Get-Process PastePlus -ErrorAction SilentlyContinue
+          $running | Stop-Process -Force
+          if ($log -notmatch '启动，数据位置') { throw '没有找到启动日志' }
+          if ($log -match '\[ERROR\]') { throw '启动时出现错误' }
+          if (-not $running) { throw 'PastePlus 启动后退出了' }
+      - name: Regression test clothesline Tab switching
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
+          pwsh -NoProfile -STA -File scripts/ci/history-tab-regression.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data')
+          if ($LASTEXITCODE -ne 0) { throw '晾衣架 Tab 回归失败' }
+      - name: Check screenshot and history pin size
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
+          pwsh -NoProfile -STA -File scripts/ci/pin-size-check.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data')
+          if ($LASTEXITCODE -ne 0) { throw '钉图尺寸检查失败' }
+      - name: Regression test favorites in all history panels
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
+          pwsh -NoProfile -STA -File scripts/ci/history-favorite-regression.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data')
+          if ($LASTEXITCODE -ne 0) { throw '收藏回归失败' }
+      - name: Regression test theme switching
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
+          pwsh -NoProfile -STA -File scripts/ci/theme-switch-regression.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data')
+          if ($LASTEXITCODE -ne 0) { throw '主题切换回归失败' }
+      # 实际操作一遍界面并截屏（历史面板、截图工具条、录屏、晾衣架），结果作为产物下载查看；不阻塞打包。
+      - name: UI snapshots
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pp-smoke'
+          pwsh -NoProfile -STA -File scripts/ci/ui-snapshots.ps1 -Exe (Join-Path $root 'App/current/PastePlus.exe') -Data (Join-Path $root 'Data') -Out (Join-Path $env:RUNNER_TEMP 'ui-snapshots')
+      - name: Save private test package draft
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_package_draft }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $build = (Get-Content BUILD_NUMBER -Raw).Trim()
+          $draft = "windows-test-$env:GITHUB_RUN_ID"
+          $dist = Join-Path $env:RUNNER_TEMP 'test-package'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item releases/win/PastePlus-win-Installer.exe (Join-Path $dist "PastePlus-Windows-$version-$build-x64-Tab-Test-Setup.exe")
+          Copy-Item releases/win/PastePlus-win-Portable.zip (Join-Path $dist "PastePlus-Windows-$version-$build-x64-Tab-Test-Portable.zip")
+          Copy-Item releases/win/BUILD.txt $dist
+          $sums = Get-ChildItem $dist -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
+          [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($sums -join "`n") + "`n")
+          $files = (Get-ChildItem $dist -File | Sort-Object Name).FullName
+          gh release create $draft $files --draft --prerelease --latest=false --target $env:GITHUB_SHA --title "Windows $version ($build) Tab 测试包" --notes "同版本测试包，等待用户验收；不发布，不上传自动更新源。构建提交：$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw '保存测试包草稿失败' }
+          gh release view $draft --json isDraft,assets
+          if ($LASTEXITCODE -ne 0) { throw '无法核对测试包草稿' }
+      # 标签构建：直接在这台机器上创建 GitHub Release，不经过 Actions 产物（产物存储配额用满时照样能发版）。
+      # 附件：给用户的安装程序和便携包，以及维护者发布自动更新源要用的全量包、索引和 BUILD.txt。
+      # 不标为 Latest，仓库首页的「最新版本」保持指向 macOS。
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/windows-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $build = (Get-Content BUILD_NUMBER -Raw).Trim()
+          if ($env:TAG -ne "windows-v$version") { throw "标签 $env:TAG 与 windows/VERSION $version 不一致" }
+          $dist = Join-Path $env:RUNNER_TEMP 'github-release'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item releases/win/PastePlus-win-Installer.exe (Join-Path $dist "PastePlus-Windows-$version-$build-x64-Setup.exe")
+          Copy-Item releases/win/PastePlus-win-Portable.zip (Join-Path $dist "PastePlus-Windows-$version-$build-x64-Portable.zip")
+          foreach ($name in @("PastePlus-$version-full.nupkg", 'releases.win.json', 'BUILD.txt')) {
+            if (-not (Test-Path "releases/win/$name")) { throw "缺少更新源文件 $name" }
+            Copy-Item "releases/win/$name" $dist
+          }
+          # 与 sha256sum 相同的格式（小写哈希、两个空格、LF 换行），可以直接 sha256sum -c 校验。
+          $sums = Get-ChildItem $dist -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
+          [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($sums -join "`n") + "`n")
+          Get-Content (Join-Path $dist 'SHA256SUMS.txt')
+          $files = (Get-ChildItem $dist -File | Sort-Object Name).FullName
+          gh release create $env:TAG $files --title "PastePlus for Windows $version" --notes-file notes.md --latest=false --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw '创建 GitHub Release 失败' }
+      # 平时的构建把安装包和界面截图作为产物上传，方便下载测试。Actions 产物空间有限（2026-11-20 曾因配额用满上传失败）：
+      # 每类只留最近 3 份（旧的留 2 份，加上这次），更早的直接删掉；清理或上传失败都不算构建失败，发版不依赖产物。
+      - name: Prune older artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $items = gh api --paginate "repos/${{ github.repository }}/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | [.id, .name, .created_at] | @tsv' |
+            ForEach-Object { $id, $name, $created = $_ -split "`t"; [pscustomobject]@{ Id = $id; Name = $name; Created = $created } }
+          foreach ($prefix in 'PastePlus-windows-x64-', 'ui-snapshots-') {
+            $items | Where-Object { $_.Name.StartsWith($prefix) } | Sort-Object Created -Descending | Select-Object -Skip 2 | ForEach-Object {
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$($_.Id)" | Out-Null
+              Write-Host "删除旧产物 $($_.Name)（$($_.Created)）"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        with:
+          name: ui-snapshots-${{ github.sha }}
+          path: ${{ runner.temp }}/ui-snapshots/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
+        with:
+          name: PastePlus-windows-x64-${{ github.sha }}
+          path: windows/releases/win/
+          if-no-files-found: error
+          retention-days: 14
