@@ -27,6 +27,7 @@ final class FolderGridState: ObservableObject {
     var onEdit: (ClipboardGroup) -> Void = { _ in }
     var onToggleCollecting: (ClipboardGroup) -> Void = { _ in }
     var onToggleFavorite: (ClipboardRecord) -> Void = { _ in }
+    var onExport: (ClipboardGroup) -> Void = { _ in }
 
     /// 最近一次网格被关掉的收藏夹和时间。点卡片关掉网格时，
     /// 气泡先收到外部点击关闭，卡片随后收到点击，不能马上又打开。

@@ -36,7 +36,7 @@ final class UpdateManager: NSObject, ObservableObject {
 
     private static let pendingVersionKey = "PastePlusPendingAutoUpdateVersion"
     private static let pendingDisplayVersionKey = "PastePlusPendingAutoUpdateDisplayVersion"
-    nonisolated private static let updateAvailableNotificationID = "local.pasteplus.update.available"
+    nonisolated static let updateAvailableNotificationID = "local.pasteplus.update.available"
     private static let updateInstalledNotificationID = "local.pasteplus.update.installed"
     private static let installRetryInterval: TimeInterval = 30
 
@@ -59,7 +59,6 @@ final class UpdateManager: NSObject, ObservableObject {
     func start() {
         guard let updater, !hasStarted else { return }
         hasStarted = true
-        UNUserNotificationCenter.current().delegate = self
         do {
             try updater.start()
         } catch {
@@ -207,6 +206,7 @@ final class UpdateManager: NSObject, ObservableObject {
     // MARK: - Notifications
 
     private func requestNotificationAuthorization() {
+        guard AppNotificationCenter.isSupportedAppBundle else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
             DiagnosticLogger.info(
                 .update,
@@ -222,30 +222,19 @@ final class UpdateManager: NSObject, ObservableObject {
         body: String,
         fallback: (@MainActor @Sendable () -> Void)? = nil
     ) {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else {
-                DiagnosticLogger.warn(.update, "notification not authorized id=\(id)")
-                if let fallback {
-                    Task { @MainActor in fallback() }
-                }
-                return
-            }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            content.sound = .default
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
-                if let error {
-                    DiagnosticLogger.error(.update, "notification failed id=\(id) error=\(error.localizedDescription)")
-                }
-            }
-        }
+        AppNotificationCenter.shared.post(
+            id: id,
+            title: title,
+            body: body,
+            category: .update,
+            fallback: fallback
+        )
     }
 
     private func clearUpdateAvailableReminder() {
         availableVersion = nil
-        UNUserNotificationCenter.current().removeDeliveredNotifications(
-            withIdentifiers: [Self.updateAvailableNotificationID]
+        AppNotificationCenter.shared.removeDelivered(
+            identifiers: [Self.updateAvailableNotificationID]
         )
     }
 }
@@ -350,26 +339,5 @@ extension UpdateManager: @preconcurrency SPUStandardUserDriverDelegate {
 
     func standardUserDriverWillFinishUpdateSession() {
         clearUpdateAvailableReminder()
-    }
-}
-
-// MARK: - UNUserNotificationCenterDelegate
-
-extension UpdateManager: UNUserNotificationCenterDelegate {
-    nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
-    }
-
-    nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
-        let identifier = response.notification.request.identifier
-        guard identifier == Self.updateAvailableNotificationID,
-              response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
-        await MainActor.run { self.checkForUpdates() }
     }
 }

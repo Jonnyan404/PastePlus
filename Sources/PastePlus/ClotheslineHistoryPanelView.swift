@@ -771,13 +771,27 @@ struct ClotheslineHistoryPanelView: View {
     }
 
     private func feedbackActionTitle(_ feedback: HistoryFeedback) -> String? {
-        if feedback == .todoCreated { return L("查看待办", "View Todos") }
-        return nil
+        switch feedback {
+        case .todoCreated:
+            return L("查看待办", "View Todos")
+        case .groupExported:
+            return L("在 Finder 中显示", "Show in Finder")
+        default:
+            return nil
+        }
     }
 
     private func feedbackAction(_ feedback: HistoryFeedback) -> (() -> Void)? {
-        if feedback == .todoCreated { return onViewTodos }
-        return nil
+        switch feedback {
+        case .todoCreated:
+            return onViewTodos
+        case .groupExported(_, let directoryPath, let markdownPath, _, _):
+            return {
+                AppState.revealExportedMarkdown(markdownPath: markdownPath, directoryPath: directoryPath)
+            }
+        default:
+            return nil
+        }
     }
 
     private func clipboardFeedbackBanner(_ feedback: ClipboardIngestionFeedback) -> some View {

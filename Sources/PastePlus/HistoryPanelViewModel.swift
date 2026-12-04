@@ -114,6 +114,7 @@ final class HistoryPanelViewModel: ObservableObject {
         }
         folderGrid.onToggleCollecting = { [weak self] folder in self?.toggleCollecting(folder) }
         folderGrid.onToggleFavorite = { [weak self] record in self?.toggleFavorite(record) }
+        folderGrid.onExport = { [weak self] folder in self?.exportGroup(folder) }
     }
 
     // MARK: - Selection
@@ -503,7 +504,13 @@ final class HistoryPanelViewModel: ObservableObject {
 
     func showFeedback(_ value: HistoryFeedback) {
         feedback = value
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+        let delay: TimeInterval
+        if case .groupExported = value {
+            delay = 6
+        } else {
+            delay = 4
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.feedback == value else { return }
             self.feedback = nil
         }

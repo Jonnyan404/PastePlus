@@ -35,6 +35,9 @@ final class AppState: ObservableObject {
     @Published private(set) var groupMembership: [UUID: [UUID]] = [:]
     /// 正在收集的收藏夹：之后复制的内容自动加入。只在本次运行内有效。
     @Published private(set) var collectingGroupID: UUID?
+    /// 正在后台导出为 Markdown 的收藏夹 ID。
+    @Published var exportingGroupIDs: Set<UUID> = []
+    var isExportingCollection: Bool { !exportingGroupIDs.isEmpty }
     @Published var settings = AppSettings()
     @Published var permissionMessage: String?
     @Published var launchAtLoginStatus: LaunchAtLoginStatus = .notFound
@@ -68,6 +71,7 @@ final class AppState: ObservableObject {
     private var persistenceWritesAllowed = true
     private var settingsSaveTask: Task<Void, Never>?
     private var settingsSaveID = UUID()
+    var collectionExportTasks: [UUID: Task<Void, Never>] = [:]
     /// Managed images are immutable content-addressed files. Cache byte sizes so each clipboard
     /// insertion does not synchronously stat every retained image on MainActor.
     private var managedImageSizes: [String: Int64] = [:]
@@ -1065,6 +1069,10 @@ final class AppState: ObservableObject {
 
     func groupMembers(groupID: UUID, limit: Int = 200) async -> [ClipboardRecord] {
         (try? await databasePersistence.fetchGroupMembers(groupID: groupID, limit: limit)) ?? []
+    }
+
+    func fetchAllGroupMembersForExport(groupID: UUID) async throws -> [ClipboardRecord] {
+        try await databasePersistence.fetchAllGroupMembers(groupID: groupID)
     }
 
     /// 新建收藏夹并放入第一批记录（同时收藏它们），失败返回 nil。

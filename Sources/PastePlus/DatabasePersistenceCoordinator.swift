@@ -412,6 +412,12 @@ final class DatabasePersistenceCoordinator: @unchecked Sendable {
         }
     }
 
+    func fetchAllGroupMembers(groupID: UUID) async throws -> [ClipboardRecord] {
+        try await onQueue { [self] in
+            try requireGroupStore().fetchAllGroupMembers(groupID: groupID).map(resolveSQLiteRecordPaths)
+        }
+    }
+
     func createGroup(_ group: ClipboardGroup, recordIDs: [UUID]) async throws {
         try await onQueue { [self] in try requireGroupStore().createGroup(group, recordIDs: recordIDs) }
     }

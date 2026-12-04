@@ -1,8 +1,10 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import PastePlusCore
 import SQLite3
+import UniformTypeIdentifiers
 
 @main
 struct PastePlusCoreBehaviorTests {
@@ -65,6 +67,9 @@ struct PastePlusCoreBehaviorTests {
         try quickActionDownloadsPreserveContentAndAvoidOverwrites()
         try exportDirectoryPathRoundTripAndLegacyDecode()
         try exportDirectoryResolutionAndFallback()
+        try markdownExportDirectoryPathRoundTripAndLegacyDecode()
+        try sqliteFetchAllGroupMembersReturnsMoreThan200InPanelOrder()
+        try collectionMarkdownExportProducesFolderWithOrderAndImages()
         try sqliteUpsertCanonicalIDOnDedupAndFetchById()
         boundedWorkGateNeverExceedsCapacity()
         try retentionCleanupDeletesExpiredRecordsAndImageFiles()
@@ -7540,5 +7545,330 @@ extension PastePlusCoreBehaviorTests {
         expectTrue(budgetResult.isDuplicate)
         expectEqual(budgetResult.committedRecord.id, original.id)
         expectEqual(budgetResult.committedRecord.favoritedAt, favDate)
+    }
+
+    private static func markdownExportDirectoryPathRoundTripAndLegacyDecode() throws {
+        expectEqual(AppSettings().markdownExportDirectoryPath, "")
+
+        var configured = AppSettings()
+        configured.markdownExportDirectoryPath = "/tmp/PastePlusMarkdownExports"
+        configured.exportDirectoryPath = "/tmp/PastePlusExports"
+
+        let encoded = try JSONEncoder().encode(PersistentSettings(settings: configured))
+        let decoded = try JSONDecoder().decode(PersistentSettings.self, from: encoded)
+        expectEqual(decoded.domainSettings.markdownExportDirectoryPath, "/tmp/PastePlusMarkdownExports")
+        expectEqual(decoded.domainSettings.exportDirectoryPath, "/tmp/PastePlusExports")
+
+        // Legacy payload missing `markdownExportDirectoryPath` must decode cleanly to "".
+        var jsonObject = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] ?? [:]
+        jsonObject.removeValue(forKey: "markdownExportDirectoryPath")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+        let decodedLegacy = try JSONDecoder().decode(PersistentSettings.self, from: legacyData)
+        expectEqual(decodedLegacy.domainSettings.markdownExportDirectoryPath, "")
+        expectEqual(decodedLegacy.domainSettings.exportDirectoryPath, "/tmp/PastePlusExports")
+
+        // SQLite settings round-trip preserves `markdownExportDirectoryPath`.
+        let fileManager = FileManager.default
+        let tempDir = fileManager.temporaryDirectory.appendingPathComponent("PastePlus-md-export-settings-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: tempDir) }
+        let store = SQLiteDatabaseStore(databaseURL: tempDir.appendingPathComponent("db.sqlite3"))
+        try store.open()
+        defer { store.close() }
+        try store.saveSettings(configured)
+        let loaded = try store.loadSettings()
+        expectEqual(loaded.markdownExportDirectoryPath, "/tmp/PastePlusMarkdownExports")
+        expectEqual(loaded.exportDirectoryPath, "/tmp/PastePlusExports")
+    }
+
+    private static func sqliteFetchAllGroupMembersReturnsMoreThan200InPanelOrder() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent("PastePlus-group-all-members-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let store = SQLiteDatabaseStore(databaseURL: root.appendingPathComponent("db.sqlite3"))
+        try store.open()
+        defer { store.close() }
+
+        let limits = ClipboardHistoryLimits(retentionDays: 0, maximumRecordCount: 500)
+        let group = ClipboardGroup(name: "Large Collection", colorIndex: 1, createdAt: .constant, updatedAt: .constant)
+        try store.createGroup(group, recordIDs: [])
+
+        var inserted: [(id: UUID, addedAt: Date)] = []
+        inserted.reserveCapacity(205)
+
+        for i in 0..<205 {
+            let record = ClipboardRecord.fixture(
+                id: UUID(),
+                kind: .text,
+                preview: "Item \(i)",
+                text: "Item \(i)",
+                contentHash: "hash-large-\(i)",
+                createdAt: Date.constant.addingTimeInterval(Double(i))
+            )
+            _ = try store.upsertRecord(record, limits: limits)
+            // Share an identical timestamp for indices 10 and 11 to also verify `r.id DESC` tie-breaker.
+            let addedAt = Date.constant.addingTimeInterval(Double(i == 11 ? 10 : i))
+            try store.setGroupMembership(recordIDs: [record.id], groupID: group.id, isMember: true, date: addedAt)
+            inserted.append((id: record.id, addedAt: addedAt))
+        }
+
+        let expectedOrder = inserted.sorted { lhs, rhs in
+            if lhs.addedAt != rhs.addedAt {
+                return lhs.addedAt > rhs.addedAt
+            }
+            return lhs.id.uuidString > rhs.id.uuidString
+        }.map(\.id)
+
+        let limited = try store.fetchGroupMembers(groupID: group.id, limit: 200)
+        expectEqual(limited.count, 200)
+        expectEqual(limited.map(\.id), Array(expectedOrder.prefix(200)))
+
+        let all = try store.fetchAllGroupMembers(groupID: group.id)
+        expectEqual(all.count, 205)
+        expectEqual(all.map(\.id), expectedOrder)
+    }
+
+    private static func collectionMarkdownExportProducesFolderWithOrderAndImages() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent("PastePlus-md-export-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let sourcesDir = root.appendingPathComponent("sources", isDirectory: true)
+        try fileManager.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+
+        // Create minimal PNG, JPG, and TIFF source files via ImageIO, plus a `.pasteboard` sidecar next to the TIFF.
+        let pngURL = sourcesDir.appendingPathComponent("sample.png")
+        let jpgURL = sourcesDir.appendingPathComponent("photo.jpg")
+        let tiffURL = sourcesDir.appendingPathComponent("clip.tiff")
+        let sidecarURL = sourcesDir.appendingPathComponent("clip.tiff.pasteboard")
+        try makeMinimalTestImage(at: pngURL, type: .png)
+        try makeMinimalTestImage(at: jpgURL, type: .jpeg)
+        try makeMinimalTestImage(at: tiffURL, type: .tiff)
+        try Data("sidecar".utf8).write(to: sidecarURL)
+
+        let missingImageURL = sourcesDir.appendingPathComponent("does-not-exist.png")
+
+        let records: [ClipboardRecord] = [
+            ClipboardRecord.fixture(
+                kind: .text,
+                preview: "First line",
+                text: "\nFirst line\nSecond line\n",
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .link,
+                preview: "https://example.com/docs",
+                text: "https://example.com/docs",
+                urlString: "https://example.com/docs",
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .link,
+                preview: "See https://example.com/guide for details",
+                text: "See https://example.com/guide for details",
+                urlString: "https://example.com/guide",
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .image,
+                preview: "[PNG]",
+                imagePath: pngURL.path,
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .image,
+                preview: "[JPG]",
+                imagePath: jpgURL.path,
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .image,
+                preview: "[TIFF]",
+                imagePath: tiffURL.path,
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .image,
+                preview: "[Missing]",
+                imagePath: missingImageURL.path,
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .image,
+                preview: "[Duplicate PNG]",
+                imagePath: pngURL.path,
+                createdAt: .constant
+            ),
+            ClipboardRecord.fixture(
+                kind: .file,
+                preview: "two files",
+                text: "/Users/test/notes.md\n/Users/test/with`backtick.txt",
+                createdAt: .constant
+            )
+        ]
+
+        let outputDir = root.appendingPathComponent("exports", isDirectory: true)
+        let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let first = try ClipboardCollectionMarkdownExport.export(
+            collectionName: "Reading / Notes",
+            records: records,
+            to: outputDir,
+            now: fixedNow
+        )
+
+        expectEqual(first.recordCount, 9)
+        expectEqual(first.exportedImageCount, 3)
+        expectEqual(first.missingImageCount, 1)
+        expectFalse(first.usedFallbackDirectory)
+        expectEqual(first.markdownFileURL.lastPathComponent, "Reading - Notes.md")
+        guard let imagesDir = first.imagesDirectoryURL else {
+            fatalError("Expected non-nil imagesDirectoryURL")
+        }
+        expectTrue(fileManager.fileExists(atPath: imagesDir.path))
+
+        let markdown = try String(contentsOf: first.markdownFileURL, encoding: .utf8)
+        let expectedMarkdown = [
+            "First line\nSecond line",
+            "<https://example.com/docs>",
+            "See https://example.com/guide for details",
+            "![](images/001.png)",
+            "![](images/002.jpg)",
+            "![](images/003.png)",
+            "> [\(L("图片文件已缺失", "Missing image file"))]",
+            "![](images/001.png)",
+            "- `/Users/test/notes.md`\n- ``/Users/test/with`backtick.txt``"
+        ].joined(separator: "\n\n") + "\n"
+        expectEqual(markdown, expectedMarkdown)
+
+        // Verify images directory contents: exactly 001.png, 002.jpg, 003.png (no .pasteboard, no duplicate 004).
+        let imageFiles = try fileManager.contentsOfDirectory(atPath: imagesDir.path).sorted()
+        expectEqual(imageFiles, ["001.png", "002.jpg", "003.png"])
+
+        // Verify PNG & JPG copied verbatim, TIFF converted to PNG with PNG magic bytes.
+        expectEqual(try Data(contentsOf: imagesDir.appendingPathComponent("001.png")), try Data(contentsOf: pngURL))
+        expectEqual(try Data(contentsOf: imagesDir.appendingPathComponent("002.jpg")), try Data(contentsOf: jpgURL))
+        let convertedPNGData = try Data(contentsOf: imagesDir.appendingPathComponent("003.png"))
+        expectTrue(convertedPNGData.count >= 8)
+        expectEqual(Array(convertedPNGData.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
+
+        // Repeated export with identical `now` creates `-1` folder without overwriting first.
+        let second = try ClipboardCollectionMarkdownExport.export(
+            collectionName: "Reading / Notes",
+            records: records,
+            to: outputDir,
+            now: fixedNow
+        )
+        expectEqual(second.directoryURL.lastPathComponent, first.directoryURL.lastPathComponent + "-1")
+        expectTrue(fileManager.fileExists(atPath: first.markdownFileURL.path))
+        expectTrue(fileManager.fileExists(atPath: second.markdownFileURL.path))
+
+        // Text-only collection creates no `images/` directory.
+        let textOnlyDir = root.appendingPathComponent("text-only", isDirectory: true)
+        let textOnlyResult = try ClipboardCollectionMarkdownExport.export(
+            collectionName: "Pure Text",
+            records: [ClipboardRecord.fixture(kind: .text, preview: "hello", text: "hello", createdAt: .constant)],
+            to: textOnlyDir,
+            now: fixedNow
+        )
+        expectNil(textOnlyResult.imagesDirectoryURL)
+        expectEqual(textOnlyResult.exportedImageCount, 0)
+        expectFalse(fileManager.fileExists(atPath: textOnlyResult.directoryURL.appendingPathComponent("images").path))
+
+        // Empty collection throws `.emptyCollection` and creates no folder.
+        let emptyDir = root.appendingPathComponent("empty-export", isDirectory: true)
+        do {
+            _ = try ClipboardCollectionMarkdownExport.export(
+                collectionName: "Empty",
+                records: [],
+                to: emptyDir,
+                now: fixedNow
+            )
+            fatalError("Expected CollectionMarkdownExportError.emptyCollection")
+        } catch let error as CollectionMarkdownExportError {
+            expectEqual(error, .emptyCollection)
+        }
+        expectFalse(fileManager.fileExists(atPath: emptyDir.path))
+
+        // sanitizeName cleans forbidden characters, Windows reserved names, long names, and blank names.
+        expectEqual(ClipboardCollectionMarkdownExport.sanitizeName("a/b:c*?\"<>|"), "a-b-c")
+        expectEqual(ClipboardCollectionMarkdownExport.sanitizeName("   \n\t  "), L("收藏夹", "Collection"))
+        expectEqual(ClipboardCollectionMarkdownExport.sanitizeName("CON"), "_CON")
+        expectEqual(ClipboardCollectionMarkdownExport.sanitizeName("nul"), "_nul")
+        expectEqual(ClipboardCollectionMarkdownExport.sanitizeName("COM1"), "_COM1")
+        let longCJK = String(repeating: "剪", count: 80)
+        expectEqual(ClipboardCollectionMarkdownExport.sanitizeName(longCJK).count, 64)
+
+        // File-occupied configuredPath falls back to fallbackDirectory with `usedFallbackDirectory == true`.
+        let blockedFile = root.appendingPathComponent("blocked-path")
+        try Data("file".utf8).write(to: blockedFile)
+        let fallbackDir = root.appendingPathComponent("fallback-downloads", isDirectory: true)
+        let fallbackResult = try ClipboardCollectionMarkdownExport.export(
+            collectionName: "Fallback",
+            records: [ClipboardRecord.fixture(kind: .text, preview: "ok", text: "ok", createdAt: .constant)],
+            configuredPath: blockedFile.path,
+            fallbackDirectory: fallbackDir,
+            now: fixedNow
+        )
+        expectTrue(fallbackResult.usedFallbackDirectory)
+        expectEqual(
+            fallbackResult.directoryURL.deletingLastPathComponent().standardizedFileURL,
+            fallbackDir.standardizedFileURL
+        )
+
+        // Cancellation throws CancellationError and leaves zero `.tmp` or output directories in parentDirectory.
+        let cancelDir = root.appendingPathComponent("cancel-export", isDirectory: true)
+        try fileManager.createDirectory(at: cancelDir, withIntermediateDirectories: true)
+        var checks = 0
+        do {
+            _ = try ClipboardCollectionMarkdownExport.export(
+                collectionName: "Cancelled",
+                records: [
+                    ClipboardRecord.fixture(kind: .image, preview: "[PNG]", imagePath: pngURL.path, createdAt: .constant),
+                    ClipboardRecord.fixture(kind: .text, preview: "later", text: "later", createdAt: .constant)
+                ],
+                to: cancelDir,
+                now: fixedNow,
+                isCancelled: {
+                    checks += 1
+                    // Allow initial guard and first record, cancel on second record after staging/images were created.
+                    return checks >= 3
+                }
+            )
+            fatalError("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        let leftover = try fileManager.contentsOfDirectory(atPath: cancelDir.path)
+        expectEqual(leftover, [])
+    }
+
+    private static func makeMinimalTestImage(at url: URL, type: UTType) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: 2,
+            height: 2,
+            bitsPerComponent: 8,
+            bytesPerRow: 2 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            fatalError("Failed to create CGContext")
+        }
+        context.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0))
+        context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        guard let cgImage = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)
+        else {
+            fatalError("Failed to create CGImageDestination for \(type.identifier)")
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            fatalError("Failed to finalize test image at \(url.path)")
+        }
     }
 }

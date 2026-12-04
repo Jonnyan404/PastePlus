@@ -403,6 +403,31 @@ struct SettingsPanelView: View {
 
                 SettingsDivider()
 
+                SettingsRow(
+                    title: L("Markdown 导出位置", "Markdown Export Location"),
+                    detail: markdownExportDirectoryDetail,
+                    help: L("用于收藏夹导出为 Markdown 目录（含文本与图片资源）", "Used when exporting collections as Markdown folders with images")
+                ) {
+                    HStack(spacing: 8) {
+                        if !appState.settings.markdownExportDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button(L("恢复默认", "Reset")) {
+                                appState.updateSettings {
+                                    $0.markdownExportDirectoryPath = ""
+                                }
+                            }
+                            .buttonStyle(CapsuleActionButtonStyle())
+                        }
+                        Button {
+                            chooseMarkdownExportDirectory()
+                        } label: {
+                            Label(L("选择…", "Choose…"), appSymbol: "folder")
+                        }
+                        .buttonStyle(CapsuleActionButtonStyle())
+                    }
+                }
+
+                SettingsDivider()
+
                 SettingsRow(title: L("录屏保存位置", "Recording Save Location"), detail: recordPathDetail) {
                     HStack(spacing: 8) {
                         if !appState.settings.screenRecordSettings.outputDirectoryPath.isEmpty {
@@ -1360,6 +1385,32 @@ struct SettingsPanelView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         appState.updateSettings {
             $0.exportDirectoryPath = url.path
+        }
+    }
+
+    private var markdownExportDirectoryDetail: String {
+        let path = appState.settings.markdownExportDirectoryPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.isEmpty {
+            return L("默认（下载）", "Default (Downloads)")
+        }
+        return path
+    }
+
+    private func chooseMarkdownExportDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = L("选择", "Choose")
+        panel.message = L("选择收藏夹 Markdown 导出默认保存目录", "Choose the default folder for Markdown collection exports")
+        panel.directoryURL = ClipboardRecordExport.resolvedDirectory(
+            configuredPath: appState.settings.markdownExportDirectoryPath
+        )
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        appState.updateSettings {
+            $0.markdownExportDirectoryPath = url.path
         }
     }
 

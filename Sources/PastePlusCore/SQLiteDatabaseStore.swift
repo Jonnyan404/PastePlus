@@ -594,6 +594,18 @@ public final class SQLiteDatabaseStore: @unchecked Sendable {
         ).map(\.record)
     }
 
+    /// 分组的全部成员，按加入时间倒序（与面板一致，不截断，用于导出）。
+    public func fetchAllGroupMembers(groupID: UUID) throws -> [ClipboardRecord] {
+        try requireOpen()
+        return try fetchRecordRows(
+            "SELECT r.id, r.kind, r.preview, r.text, r.url_string, r.image_path, r.source_name, r.source_bundle, "
+                + "r.content_hash, r.created_at, r.last_used_at, r.text_bytes, r.image_bytes, r.search_text, r.favorited_at "
+                + "FROM clipboard_group_members m JOIN clipboard_records r ON r.id = m.record_id "
+                + "WHERE m.group_id = ? ORDER BY m.added_at DESC, r.id DESC",
+            bindings: [.text(groupID.uuidString)]
+        ).map(\.record)
+    }
+
     /// 每条记录属于哪些分组，分组按创建先后排列。成员卡片的色带据此上色。
     public func fetchGroupMembershipIndex() throws -> [UUID: [UUID]] {
         try requireOpen()

@@ -93,6 +93,23 @@ struct FolderGridPopover: View {
             .buttonStyle(.plain)
             .help(isCollecting ? L("停止收集", "Stop Collecting") : L("开始收集：之后复制的内容自动放进来", "Start Collecting: automatically add future copies here"))
 
+            let isExporting = appState.isExportingGroup(group.id)
+            Button {
+                grid.onExport(group)
+            } label: {
+                if isExporting {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Image(appSymbol: "square.and.arrow.up", pointSize: 12)
+                        .foregroundStyle(memberCount == 0 ? PanelDesign.textDim : PanelDesign.textMuted)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(memberCount == 0 || isExporting)
+            .help(isExporting ? L("正在后台导出…", "Exporting in background…") : L("导出为 Markdown", "Export as Markdown"))
+
             Button {
                 grid.edit(group)
             } label: {

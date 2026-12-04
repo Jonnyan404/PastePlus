@@ -665,6 +665,9 @@ struct MenuBarDropdownView: View {
         folderGrid.onToggleFavorite = { record in
             Task { _ = await appState.toggleFavorite(record) }
         }
+        folderGrid.onExport = { folder in
+            appState.exportCollectionAsMarkdown(folder)
+        }
     }
 
     /// 网格里一格的右键菜单。
@@ -702,6 +705,8 @@ struct MenuBarDropdownView: View {
 
     private func folderMenuEntries(_ folder: ClipboardGroup) -> [HistoryMenuEntry] {
         let isCollecting = appState.collectingGroupID == folder.id
+        let memberCount = appState.groups.first(where: { $0.id == folder.id })?.memberCount ?? 0
+        let isExporting = appState.isExportingGroup(folder.id)
         return [
             .action(L("打开", "Open"), symbol: "square.grid.2x2") {
                 folderGrid.open(folder.id, anchor: AnyHashable(folder.id))
@@ -709,6 +714,13 @@ struct MenuBarDropdownView: View {
             .action(L("重命名和颜色…", "Rename & Color…"), symbol: "pencil") { folderGrid.edit(folder) },
             .action(isCollecting ? L("停止收集", "Stop Collecting") : L("开始收集", "Start Collecting"), symbol: isCollecting ? "stop.circle" : "tray.and.arrow.down") {
                 folderGrid.onToggleCollecting(folder)
+            },
+            .action(
+                isExporting ? L("正在导出…", "Exporting…") : L("导出为 Markdown", "Export as Markdown"),
+                symbol: "square.and.arrow.up",
+                isEnabled: memberCount > 0 && !isExporting
+            ) {
+                appState.exportCollectionAsMarkdown(folder)
             },
             .separator,
             .action(L("删除收藏夹", "Delete Collection"), symbol: "trash", isDestructive: true) {

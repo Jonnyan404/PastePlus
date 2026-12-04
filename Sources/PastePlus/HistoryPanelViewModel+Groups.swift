@@ -175,6 +175,7 @@ extension HistoryPanelViewModel {
     func groupMenuEntries(_ summary: ClipboardGroupSummary) -> [HistoryMenuEntry] {
         let group = summary.group
         let isCollecting = appState.collectingGroupID == group.id
+        let isExporting = appState.isExportingGroup(group.id)
         return [
             .action(L("打开", "Open"), symbol: "square.grid.2x2") { [weak self] in
                 self?.openFolder(group.id)
@@ -187,11 +188,40 @@ extension HistoryPanelViewModel {
             .action(isCollecting ? L("停止收集", "Stop Collecting") : L("开始收集", "Start Collecting"), symbol: isCollecting ? "stop.circle" : "tray.and.arrow.down") { [weak self] in
                 self?.toggleCollecting(group)
             },
+            .action(
+                isExporting ? L("正在导出…", "Exporting…") : L("导出为 Markdown", "Export as Markdown"),
+                symbol: "square.and.arrow.up",
+                isEnabled: summary.memberCount > 0 && !isExporting
+            ) { [weak self] in
+                self?.exportGroup(group)
+            },
             .separator,
             .action(L("删除收藏夹", "Delete Collection"), symbol: "trash", isDestructive: true) { [weak self] in
                 self?.deleteGroup(group)
             }
         ]
+    }
+
+    func exportGroup(_ group: ClipboardGroup) {
+        appState.exportCollectionAsMarkdown(group) { [weak self] status in
+            guard let self else { return }
+            switch status {
+            case .started(let name), .alreadyExporting(let name):
+                self.showFeedback(.groupExportStarted(name))
+            case .succeeded(let name, let result):
+                self.showFeedback(.groupExported(
+                    name: name,
+                    directoryPath: result.directoryURL.path,
+                    markdownPath: result.markdownFileURL.path,
+                    count: result.recordCount,
+                    missingImages: result.missingImageCount
+                ))
+            case .empty(let name):
+                self.showFeedback(.groupExportEmpty(name))
+            case .failed(let name, let reason):
+                self.showFeedback(.groupExportFailed(name, reason))
+            }
+        }
     }
 
     func toggleCollecting(_ group: ClipboardGroup) {

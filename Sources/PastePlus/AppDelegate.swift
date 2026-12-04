@@ -50,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installStandardEditMenu()
         let integrations = systemIntegrations
         appState.load()
+        AppNotificationCenter.shared.configure(onOpenUpdate: { [weak self] in
+            self?.updateManager.checkForUpdates()
+        })
         if integrations.updates {
             if updateManager.isConfigured {
                 DiagnosticLogger.info(.launch, "Sparkle updater configured")
@@ -132,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         clipboardCoordinator.stop()
         appState.flushPendingSave()
+        appState.cancelActiveExports()
         appState.closePersistence()
         #if PASTEPLUS_DEBUG_TOOLS
         debugTools.releaseInstanceLock()
@@ -320,6 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || collagePanel?.isVisible == true
             || menuBarDropdown?.isVisible == true
             || ScreenshotPinBoard.shared.hasPins
+            || appState.isExportingCollection
     }
 
     @objc private func checkForUpdatesAction() {

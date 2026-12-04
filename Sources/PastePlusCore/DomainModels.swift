@@ -318,6 +318,8 @@ public struct AppSettings: Equatable, Sendable {
     public var screenshotStyle: ScreenshotStyle
     /// Default directory for exported images and downloads (empty = system Downloads).
     public var exportDirectoryPath: String
+    /// Default directory for exported Markdown collection folders (empty = system Downloads).
+    public var markdownExportDirectoryPath: String
     /// Region recording defaults (duration, fps, overlays).
     public var screenRecordSettings: ScreenRecordSettings
     public var theme: AppTheme
@@ -373,6 +375,7 @@ public struct AppSettings: Equatable, Sendable {
         lastCollageTemplateID: String = CollageTemplateCatalog.default.id,
         screenshotStyle: ScreenshotStyle = .default,
         exportDirectoryPath: String = "",
+        markdownExportDirectoryPath: String = "",
         screenRecordSettings: ScreenRecordSettings = .default,
         theme: AppTheme = .ink,
         language: AppLanguage = .system,
@@ -408,6 +411,7 @@ public struct AppSettings: Equatable, Sendable {
         self.lastCollageTemplateID = lastCollageTemplateID
         self.screenshotStyle = screenshotStyle
         self.exportDirectoryPath = exportDirectoryPath
+        self.markdownExportDirectoryPath = markdownExportDirectoryPath
         self.screenRecordSettings = screenRecordSettings
         self.theme = appearance.map { AppTheme(legacyAppearance: $0) } ?? theme
         self.language = language

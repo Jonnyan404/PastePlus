@@ -97,6 +97,10 @@ enum HistoryFeedback: Equatable {
     case groupCollecting(String)
     case groupCollectingStopped(String)
     case groupDeleted(String)
+    case groupExportStarted(String)
+    case groupExported(name: String, directoryPath: String, markdownPath: String, count: Int, missingImages: Int)
+    case groupExportEmpty(String)
+    case groupExportFailed(String, String)
     case addedToGroup(String, count: Int)
     case removedFromGroup(String)
     case favoritedRecords(Int)
@@ -128,6 +132,13 @@ enum HistoryFeedback: Equatable {
         case .groupCollecting(let name): L("正在收集到「\(name)」，之后复制的内容会自动放进去", "Collecting into \"\(name)\". New copies will be added automatically.")
         case .groupCollectingStopped(let name): L("已停止收集到「\(name)」", "Stopped collecting into \"\(name)\"")
         case .groupDeleted(let name): L("已删除收藏夹「\(name)」，里面的记录仍是收藏", "Deleted collection \"\(name)\". Its items remain favorited.")
+        case .groupExportStarted(let name): L("正在后台导出「\(name)」…", "Exporting \"\(name)\" in background…")
+        case .groupExported(let name, _, _, let count, let missingImages):
+            missingImages > 0
+                ? L("已导出「\(name)」（\(count) 条，\(missingImages) 张图片缺失）", "Exported \"\(name)\" (\(count) items, \(missingImages) missing images)")
+                : L("已导出「\(name)」（\(count) 条）", "Exported \"\(name)\" (\(count) items)")
+        case .groupExportEmpty(let name): L("收藏夹「\(name)」是空的，没有可导出的内容", "Collection \"\(name)\" is empty")
+        case .groupExportFailed(let name, let reason): L("导出「\(name)」失败：\(reason)", "Failed to export \"\(name)\": \(reason)")
         case .addedToGroup(let name, let count): count > 1 ? L("已把 \(count) 条记录收藏到「\(name)」", "Added \(count) items to \"\(name)\"") : L("已收藏到「\(name)」", "Added to \"\(name)\"")
         case .removedFromGroup(let name): L("已移出「\(name)」", "Removed from \"\(name)\"")
         case .favoritedRecords(let count): L("已收藏 \(count) 条记录", "Favorited \(count) items")
@@ -144,13 +155,15 @@ enum HistoryFeedback: Equatable {
 
     var systemImage: String {
         switch self {
-        case .todoCreated: "checkmark.circle.fill"
+        case .todoCreated, .groupExported: "checkmark.circle.fill"
         case .qrCodeCreated, .qrCodeCreatedAndCopied, .qrCodeCopied: "qrcode"
         case .recordDeleted, .historyDeleted, .todoDeleted, .qrCodeDeleted, .groupDeleted: "trash.fill"
         case .groupCreated, .addedToGroup, .removedFromGroup: "folder.fill"
         case .groupCollecting, .groupCollectingStopped: "tray.and.arrow.down.fill"
+        case .groupExportStarted: "square.and.arrow.up"
+        case .groupExportEmpty: "folder"
         case .favoritedRecords, .unfavoritedRecords: "star.fill"
-        case .pinFailed, .persistenceFailed: "exclamationmark.triangle.fill"
+        case .pinFailed, .persistenceFailed, .groupExportFailed: "exclamationmark.triangle.fill"
         case .dragAcceptedNatively, .dragPastedToTarget: "arrow.down.doc.fill"
         case .dragCopiedToClipboardOnly: "doc.on.clipboard"
         case .dragCancelled: "xmark.circle"
@@ -160,10 +173,10 @@ enum HistoryFeedback: Equatable {
 
     var tint: Color {
         switch self {
-        case .recordDeleted, .historyDeleted, .todoDeleted, .qrCodeDeleted, .pinFailed, .persistenceFailed: PanelDesign.danger
-        case .todoCreated, .qrCodeCreated, .qrCodeCreatedAndCopied, .qrCodeCopied: PanelDesign.success
-        case .groupCreated, .addedToGroup, .groupCollecting: PanelDesign.accent
-        case .removedFromGroup, .groupCollectingStopped, .groupDeleted: PanelDesign.textMuted
+        case .recordDeleted, .historyDeleted, .todoDeleted, .qrCodeDeleted, .pinFailed, .persistenceFailed, .groupExportFailed: PanelDesign.danger
+        case .todoCreated, .qrCodeCreated, .qrCodeCreatedAndCopied, .qrCodeCopied, .groupExported: PanelDesign.success
+        case .groupCreated, .addedToGroup, .groupCollecting, .groupExportStarted: PanelDesign.accent
+        case .removedFromGroup, .groupCollectingStopped, .groupDeleted, .groupExportEmpty: PanelDesign.textMuted
         case .favoritedRecords, .unfavoritedRecords: PanelDesign.warning
         case .dragAcceptedNatively, .dragPastedToTarget: PanelDesign.accent
         case .dragCopiedToClipboardOnly, .dragCancelled: PanelDesign.textMuted
