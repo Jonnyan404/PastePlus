@@ -54,4 +54,5 @@ The local control plane (`--control-plane`), demo data (`--demo-seed`), self-cap
 - Add focused regression tests for changed core behavior.
 - Use Conventional Commit subjects (`feat:`, `fix:`, `test:`, `docs:`, `chore:`).
 - Keep generated bundles, local databases, `.env`, and diagnostic logs out of commits.
+- Clean up merged branches immediately: once a branch is merged into `main`, remove its linked `git worktree` (if any, after confirming clean status) and delete the merged local branch (`git branch -d <branch>`, and the remote branch if pushed).
 - External contributions are subject to the CLA in `CONTRIBUTING.md`.
