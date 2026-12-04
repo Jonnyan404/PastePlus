@@ -174,6 +174,12 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
     public var themeSurfaceSolidity: [String: Double]
     /// 历史面板自定义背景图配置；旧版本缺失时默认关闭。
     public var panelBackdrop: PanelBackdropSettings
+    /// 历史面板自定义标签页配置；旧版本缺失时回落到默认全部显示。
+    public var historyTabs: HistoryTabSettings
+    /// 待办快捷键在历史面板内打开待办标签页；旧版本缺失时默认关闭。
+    public var openTodoInHistoryPanel: Bool
+    /// 上次历史面板停留的标签页；旧版本缺失或未知值时为 nil。
+    public var lastHistoryTab: HistoryFilter?
     /// Retained for rollback compatibility with builds that predate named themes.
     public var appearance: AppAppearance
 
@@ -220,6 +226,9 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         case todoPanelPlacement
         case themeSurfaceSolidity
         case panelBackdrop
+        case historyTabs
+        case openTodoInHistoryPanel
+        case lastHistoryTab
         case appearance
     }
 
@@ -272,6 +281,10 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             uniqueKeysWithValues: settings.themeSurfaceSolidity.map { ($0.key.rawValue, ThemeSurfaceOpacity.clamped($0.value)) }
         )
         panelBackdrop = settings.panelBackdrop.clamped()
+        let normalizedHistoryTabs = settings.historyTabs.normalized()
+        historyTabs = normalizedHistoryTabs
+        openTodoInHistoryPanel = normalizedHistoryTabs.containsTodos ? settings.openTodoInHistoryPanel : false
+        lastHistoryTab = settings.lastHistoryTab
         appearance = settings.theme.appearance
     }
 
@@ -359,6 +372,11 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             ?? .right
         themeSurfaceSolidity = (try? container.decodeIfPresent([String: Double].self, forKey: .themeSurfaceSolidity)) ?? [:]
         panelBackdrop = (try? container.decodeIfPresent(PanelBackdropSettings.self, forKey: .panelBackdrop))?.clamped() ?? .default
+        historyTabs = (try? container.decodeIfPresent(HistoryTabSettings.self, forKey: .historyTabs))?.normalized() ?? .default
+        let decodedOpenTodoInHistoryPanel = (try? container.decodeIfPresent(Bool.self, forKey: .openTodoInHistoryPanel)) ?? false
+        openTodoInHistoryPanel = historyTabs.containsTodos ? decodedOpenTodoInHistoryPanel : false
+        let rawLastHistoryTab = try? container.decodeIfPresent(String.self, forKey: .lastHistoryTab)
+        lastHistoryTab = rawLastHistoryTab.flatMap(HistoryFilter.init(rawValue:))
         appearance = theme.appearance
     }
 
@@ -401,7 +419,10 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             historyPanelStyle: historyPanelStyle,
             historyPanelPlacement: historyPanelPlacement,
             todoPanelPlacement: todoPanelPlacement,
-            panelBackdrop: panelBackdrop
+            panelBackdrop: panelBackdrop,
+            historyTabs: historyTabs,
+            openTodoInHistoryPanel: openTodoInHistoryPanel,
+            lastHistoryTab: lastHistoryTab
         ).withThemeSurfaceSolidity(themeSurfaceSolidity)
     }
 }

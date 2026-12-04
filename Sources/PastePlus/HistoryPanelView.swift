@@ -157,9 +157,18 @@ struct HistoryPanelView: View {
             }
         }
         .onChange(of: appState.historyPresentationID) {
-            model.resetForPresentation()
+            model.resetForPresentation(requestedTab: appState.consumePendingHistoryTab())
+        }
+        .onChange(of: appState.historyTabRequestID) {
+            if let tab = appState.consumeRequestedHistoryTab() {
+                model.applyRequestedTab(tab)
+            }
+        }
+        .onChange(of: appState.settings.historyTabs) {
+            model.syncSelectedFilterWithSettings()
         }
         .onChange(of: model.selectedFilter) {
+            appState.rememberHistoryTab(model.selectedFilter)
             model.closeFolder()
             if !model.canMultiSelect { model.exitMultiSelect() }
             model.requestDatabasePage()
@@ -339,9 +348,7 @@ struct HistoryPanelView: View {
     @ViewBuilder
     private var standardHeaderContent: some View {
         PanelToolbarIconButton(systemName: "arrow.clockwise", helpText: L("回到最新记录", "Back to Latest")) {
-            model.clearSearch(immediate: true)
-            model.selectedFilter = .all
-            model.selectFirstRecord()
+            model.returnToLatest()
         }
 
         PanelSearchField(
@@ -353,7 +360,7 @@ struct HistoryPanelView: View {
         )
 
         HStack(spacing: PanelDesign.spacingS) {
-            ForEach(HistoryFilter.allCases) { filter in
+            ForEach(model.visibleFilters) { filter in
                 PanelFilterButton(
                     title: filter.title,
                     tint: filter.tint,
@@ -655,14 +662,8 @@ struct HistoryPanelView: View {
             case 3:
                 model.searchFocusRequestID &+= 1
                 return true
-            case 18, 19, 20, 21:
-                // 新增收藏分类后仍保留原有 ⌘1…⌘4 的分类含义。
-                let filters: [HistoryFilter] = [.all, .text, .link, .image]
-                let index = Int(event.keyCode - 18)
-                if filters.indices.contains(index) {
-                    model.selectedFilter = filters[index]
-                }
-                return true
+            case 18, 19, 20, 21, 23, 22, 26:
+                return model.selectShortcutTab(keyCode: event.keyCode)
             case 45:
                 model.openInspector(.todo)
                 return true
@@ -700,7 +701,7 @@ struct HistoryPanelView: View {
         }
 
         if event.keyCode == 48, !event.isEditingText || model.isSearchFocused {
-            model.cycleFilter()
+            model.cycleFilter(by: modifiers.contains(.shift) ? -1 : 1)
             return true
         }
 

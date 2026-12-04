@@ -198,6 +198,12 @@ final class ControlPlaneRouter {
             "theme": .string(appState.settings.theme.rawValue),
             "language": .string(appState.settings.language.rawValue),
             "historyPanelStyle": .string(appState.settings.historyPanelStyle.rawValue),
+            "historyTabs": .object([
+                "order": .array(appState.settings.historyTabs.order.map { .string($0.rawValue) }),
+                "hidden": .array(appState.settings.historyTabs.hidden.map { .string($0.rawValue) }),
+                "visible": .array(appState.settings.historyTabs.visibleTabs.map { .string($0.rawValue) })
+            ]),
+            "openTodoInHistoryPanel": .bool(appState.settings.openTodoInHistoryPanel),
             "accessibilityGranted": .bool(AXIsProcessTrusted()),
             "screenCaptureGranted": .bool(CGPreflightScreenCaptureAccess()),
             "counts": .object([
@@ -229,6 +235,15 @@ final class ControlPlaneRouter {
             }
             if let raw = params["todoPanelPlacement"]?.stringValue, let placement = TodoPanelPlacement(rawValue: raw) {
                 settings.todoPanelPlacement = placement
+            }
+            if let rawOrder = params["historyTabOrder"]?.arrayValue?.compactMap(\.stringValue) {
+                settings.historyTabs.order = rawOrder.compactMap(HistoryFilter.init(rawValue:))
+            }
+            if let rawHidden = params["hiddenHistoryTabs"]?.arrayValue?.compactMap(\.stringValue) {
+                settings.historyTabs.hidden = rawHidden.compactMap(HistoryFilter.init(rawValue:))
+            }
+            if let val = params["openTodoInHistoryPanel"]?.boolValue {
+                settings.openTodoInHistoryPanel = val
             }
             if let autoHide = params["autoHideEnabled"]?.boolValue {
                 settings.autoHidePanels = autoHide

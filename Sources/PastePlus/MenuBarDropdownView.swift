@@ -14,8 +14,8 @@ struct MenuBarDropdownView: View {
     @ObservedObject private var theme = PanelThemeController.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isPanelVisible) private var isPanelVisible
-    @State private var selectedTab: MenuBarDropdownTab = .default
-    /// 收藏独立分页，避免受历史面板的筛选或已加载窗口影响。
+    @State private var selectedTab: HistoryFilter
+    /// 各分页标签独立分页，避免受历史面板的筛选或已加载窗口影响。
     @State private var pages: [PagedTab: PagedRecords] = [:]
     @State private var quickTodoTitle = ""
     /// 输入框实时内容；`appliedQuery` 是防抖后真正用于查询的关键词。
@@ -52,11 +52,13 @@ struct MenuBarDropdownView: View {
         let query: String
     }
 
-    /// 收藏、文本、图片从数据库分页读取，滚到底部自动加载下一页。
+    /// 全部、收藏、文本、链接、图片从数据库分页读取，滚到底部自动加载下一页。
     private enum PagedTab: Hashable, CaseIterable {
+        case all
         case favorites
         case text
-        case images
+        case link
+        case image
     }
 
     private struct PagedRecords {
@@ -87,7 +89,23 @@ struct MenuBarDropdownView: View {
         self.onPaste = onPaste
         self.onOpenSettings = onOpenSettings
         self.onClose = onClose
+        _selectedTab = State(initialValue: appState.currentResolvedHistoryTab)
         _folderGrid = StateObject(wrappedValue: FolderGridState(appState: appState))
+    }
+
+    private var visibleTabs: [HistoryFilter] {
+        appState.settings.historyTabs.visibleTabs
+    }
+
+    private func pagedTab(for tab: HistoryFilter) -> PagedTab? {
+        switch tab {
+        case .all: .all
+        case .favorites: .favorites
+        case .text: .text
+        case .link: .link
+        case .image: .image
+        case .todos, .qrCodes: nil
+        }
     }
 
     var body: some View {
@@ -150,7 +168,8 @@ struct MenuBarDropdownView: View {
         .appColorScheme()
         .background(KeyboardHandlingView(onKeyDown: handleKey))
         .task(id: LoadKey(revision: Int(truncatingIfNeeded: appState.historyRevision), query: appliedQuery)) {
-            for tab in PagedTab.allCases {
+            let tabsToLoad = visibleTabs.compactMap(pagedTab(for:))
+            for tab in tabsToLoad {
                 await loadPage(tab, reset: true)
             }
             folderGrid.reload()
@@ -169,8 +188,20 @@ struct MenuBarDropdownView: View {
         }
         .onChange(of: appliedQuery) { selectedIndex = 0 }
         .onChange(of: selectedTab) {
+            appState.rememberHistoryTab(selectedTab)
             selectedIndex = 0
             folderGrid.close()
+            if let paged = pagedTab(for: selectedTab), pages[paged] == nil {
+                Task { await loadPage(paged, reset: true) }
+            }
+        }
+        .onChange(of: appState.settings.historyTabs) {
+            let resolved = appState.settings.historyTabs.resolvedTab(for: selectedTab)
+            if selectedTab != resolved {
+                selectedTab = resolved
+            } else if let paged = pagedTab(for: selectedTab), pages[paged] == nil {
+                Task { await loadPage(paged, reset: true) }
+            }
         }
         .onAppear(perform: configureFolderGrid)
         .onChange(of: isPanelVisible) {
@@ -186,19 +217,38 @@ struct MenuBarDropdownView: View {
             appliedQuery = ""
             selectedIndex = 0
             showsKeyboardSelection = request.viaKeyboard
+            if let target = request.targetTab, visibleTabs.contains(target) {
+                selectedTab = target
+            } else {
+                selectedTab = appState.settings.historyTabs.resolvedTab(
+                    for: appState.lastHistoryTab ?? selectedTab
+                )
+            }
             Task { @MainActor in
                 await Task.yield()
                 focusedField = .search
             }
+        }
+        .onReceive(session.$tabSwitchRequest) { request in
+            guard let request, visibleTabs.contains(request.tab) else { return }
+            cancelDeleteConfirmation()
+            folderEditor = nil
+            folderGrid.close()
+            searchText = ""
+            appliedQuery = ""
+            selectedIndex = 0
+            switchTab(to: request.tab)
         }
         #if PASTEPLUS_DEBUG_TOOLS
         .onReceive(appState.debugUIControl.$dropdownTab) { command in
             guard let command else { return }
             appState.debugUIControl.consumeDropdownTab(command)
             switch command.key.lowercased() {
+            case "all": selectedTab = .all
             case "favorites", "starred": selectedTab = .favorites
             case "text": selectedTab = .text
-            case "images", "image": selectedTab = .images
+            case "link", "links": selectedTab = .link
+            case "images", "image": selectedTab = .image
             case "todos", "todo": selectedTab = .todos
             case "qr", "qrcodes", "qrcode": selectedTab = .qrCodes
             default: break
@@ -273,7 +323,14 @@ struct MenuBarDropdownView: View {
         switch event.keyCode {
         case 48:
             guard modifiers.isEmpty || modifiers == .shift else { return false }
-            switchTab(to: selectedTab.advanced(by: modifiers == .shift ? -1 : 1))
+            switchTab(to: appState.settings.historyTabs.advancedTab(from: selectedTab, by: modifiers == .shift ? -1 : 1))
+            return true
+        case 18, 19, 20, 21, 23, 22, 26:
+            guard modifiers == .command else { return false }
+            if let number = HistoryFilter.fromShortcutKeyCode(event.keyCode),
+               let target = appState.settings.historyTabs.tab(atShortcutNumber: number) {
+                switchTab(to: target)
+            }
             return true
         case 53:
             guard modifiers.isEmpty else { return false }
@@ -308,7 +365,7 @@ struct MenuBarDropdownView: View {
     /// 图片和二维码是两列网格，上下键按行移动。
     private var verticalStep: Int {
         switch selectedTab {
-        case .images, .qrCodes: MenuBarDropdownLayout.mediaGridColumns
+        case .image, .qrCodes: MenuBarDropdownLayout.mediaGridColumns
         default: 1
         }
     }
@@ -316,14 +373,14 @@ struct MenuBarDropdownView: View {
     /// 网格里左右键选择相邻项；搜索框有文字时左右键留给输入框移动光标。
     private var allowsHorizontalNavigation: Bool {
         switch selectedTab {
-        case .favorites, .images, .qrCodes:
+        case .favorites, .image, .qrCodes:
             focusedField == nil || (focusedField == .search && searchText.isEmpty)
-        case .text, .todos:
+        case .all, .text, .link, .todos:
             false
         }
     }
 
-    private func switchTab(to tab: MenuBarDropdownTab) {
+    private func switchTab(to tab: HistoryFilter) {
         withAnimation(reduceMotion ? nil : PanelDesign.selectionAnimation) {
             selectedTab = tab
         }
@@ -349,6 +406,9 @@ struct MenuBarDropdownView: View {
     /// 回车：剪贴板记录直接粘贴，待办切换完成状态，二维码复制图片。
     private func activateSelection() -> Bool {
         switch selectedTab {
+        case .all:
+            guard allRecords.indices.contains(selectedIndex) else { return false }
+            onPaste(allRecords[selectedIndex])
         case .favorites:
             let items = favoriteEntries
             guard items.indices.contains(selectedIndex) else { return false }
@@ -359,7 +419,10 @@ struct MenuBarDropdownView: View {
         case .text:
             guard textRecords.indices.contains(selectedIndex) else { return false }
             onPaste(textRecords[selectedIndex])
-        case .images:
+        case .link:
+            guard linkRecords.indices.contains(selectedIndex) else { return false }
+            onPaste(linkRecords[selectedIndex])
+        case .image:
             guard imageRecords.indices.contains(selectedIndex) else { return false }
             onPaste(imageRecords[selectedIndex])
         case .todos:
@@ -376,9 +439,11 @@ struct MenuBarDropdownView: View {
 
     private var currentItemIDs: [UUID] {
         switch selectedTab {
+        case .all: allRecords.map(\.id)
         case .favorites: favoriteEntries.map(\.id)
         case .text: textRecords.map(\.id)
-        case .images: imageRecords.map(\.id)
+        case .link: linkRecords.map(\.id)
+        case .image: imageRecords.map(\.id)
         case .todos: filteredTodos.map(\.id)
         case .qrCodes: filteredQRCodes.map(\.id)
         }
@@ -407,32 +472,42 @@ struct MenuBarDropdownView: View {
     private var hasSearch: Bool { !appliedQuery.isEmpty }
 
     private var header: some View {
-        HStack(spacing: 2) {
-            ForEach(MenuBarDropdownTab.allCases) { tab in
-                Button {
-                    withAnimation(reduceMotion ? nil : PanelDesign.selectionAnimation) {
-                        selectedTab = tab
+        HStack(spacing: 4) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(visibleTabs) { tab in
+                            Button {
+                                withAnimation(reduceMotion ? nil : PanelDesign.selectionAnimation) {
+                                    selectedTab = tab
+                                }
+                                if tab == .todos {
+                                    requestQuickTodoFocus()
+                                }
+                            } label: {
+                                Text(tab.title)
+                                    .font(.system(size: 11, weight: selectedTab == tab ? .semibold : .medium))
+                                    .foregroundStyle(selectedTab == tab ? PanelDesign.textPrimary : PanelDesign.textMuted)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 5)
+                                    .background(selectedTab == tab ? PanelDesign.selectedFill : Color.clear)
+                                    .clipShape(PanelChromeShape(role: .capsule))
+                                    .panelHoverSurface(cornerRadius: 14)
+                            }
+                            .buttonStyle(.plain)
+                            .id(tab)
+                            .layoutPriority(1)
+                        }
                     }
-                    if tab == .todos {
-                        requestQuickTodoFocus()
-                    }
-                } label: {
-                    Text(tab.title)
-                        .font(.system(size: 11, weight: selectedTab == tab ? .semibold : .medium))
-                        .foregroundStyle(selectedTab == tab ? PanelDesign.textPrimary : PanelDesign.textMuted)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                        .background(selectedTab == tab ? PanelDesign.selectedFill : Color.clear)
-                        .clipShape(PanelChromeShape(role: .capsule))
-                        .panelHoverSurface(cornerRadius: 14)
                 }
-                .buttonStyle(.plain)
-                .layoutPriority(1)
+                .onChange(of: selectedTab) {
+                    withAnimation(reduceMotion ? nil : PanelDesign.quickAnimation) {
+                        proxy.scrollTo(selectedTab, anchor: .center)
+                    }
+                }
             }
-
-            Spacer(minLength: 4)
 
             // 待办和二维码有各自的删除方式，这里只批量删除剪贴板记录；占位保持设置按钮不移动。
             Button(action: requestDeleteConfirmation) {
@@ -469,16 +544,99 @@ struct MenuBarDropdownView: View {
     @ViewBuilder
     private var tabContent: some View {
         switch selectedTab {
+        case .all:
+            allList
         case .favorites:
             favoriteGrid
         case .text:
             textList
-        case .images:
+        case .link:
+            linkList
+        case .image:
             imageGrid
         case .todos:
             todoList
         case .qrCodes:
             qrGrid
+        }
+    }
+
+    // MARK: - 全部
+
+    private var allRecords: [ClipboardRecord] { pages[.all]?.records ?? [] }
+
+    private var allList: some View {
+        let records = allRecords
+        let selected = selectedItemID
+        return Group {
+            if records.isEmpty {
+                pagedEmptyState(.all, icon: "doc.on.clipboard", empty: L("暂无剪贴板记录", "No clipboard items"), noMatch: L("没有匹配的记录", "No matching items"))
+            } else {
+                selectionScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(records) { record in
+                            Button {
+                                onPaste(record)
+                            } label: {
+                                allRow(record, isSelected: selected == record.id)
+                            }
+                            .buttonStyle(.plain)
+                            .id(record.id)
+                            .folderFlyout(grid: folderGrid, appState: appState, anchor: record.id)
+                            .contextMenu { recordMenu(record) }
+                        }
+                        pagingFooter(.all)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func allRow(_ record: ClipboardRecord, isSelected: Bool) -> some View {
+        if record.kind == .image {
+            HStack(spacing: 8) {
+                ZStack {
+                    PanelDesign.bgHighlight
+                    AsyncImagePreview(path: record.imagePath, maxPixelSize: 96) { image, didLoadPreview in
+                        if let image {
+                            Image(nsImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 32, height: 32)
+                                .clipped()
+                        } else if didLoadPreview {
+                            Image(appSymbol: "photo", pointSize: 13)
+                                .foregroundStyle(PanelDesign.textDim)
+                        } else {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                }
+                .frame(width: 32, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(PanelDesign.hairline, lineWidth: 1)
+                )
+
+                Text(compactPreview(record.preview))
+                    .font(PanelDesign.labelFont)
+                    .foregroundStyle(PanelDesign.textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                FolderDots(colorIndexes: appState.groupColorIndexes(for: record.id))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(isSelected ? PanelDesign.selectedFill : Color.clear)
+            .compactHover(cornerRadius: 7)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(PanelDesign.hairline.opacity(0.6)).frame(height: 1)
+            }
+        } else {
+            textRow(record, isSelected: isSelected)
         }
     }
 
@@ -732,7 +890,7 @@ struct MenuBarDropdownView: View {
 
     private func beginNewFolder(recordIDs: [UUID]) {
         let first = recordIDs.first.flatMap { id in
-            (favoriteRecords + textRecords + imageRecords + folderGrid.members).first { $0.id == id }
+            (allRecords + favoriteRecords + textRecords + linkRecords + imageRecords + folderGrid.members).first { $0.id == id }
         }
         folderGrid.close()
         folderEditor = FolderEditorDraft(
@@ -784,11 +942,15 @@ struct MenuBarDropdownView: View {
 
     private func historyQuery(for tab: PagedTab, cursor: HistoryCursor?) -> HistoryQuery {
         switch tab {
+        case .all:
+            HistoryQuery(query: appliedQuery, kind: .all, limit: pageSize, cursor: cursor)
         case .favorites:
             HistoryQuery(query: appliedQuery, favoritesOnly: true, limit: pageSize, cursor: cursor)
         case .text:
-            HistoryQuery(query: appliedQuery, kind: .textAndLink, limit: pageSize, cursor: cursor)
-        case .images:
+            HistoryQuery(query: appliedQuery, kind: .text, limit: pageSize, cursor: cursor)
+        case .link:
+            HistoryQuery(query: appliedQuery, kind: .link, limit: pageSize, cursor: cursor)
+        case .image:
             HistoryQuery(query: appliedQuery, kind: .image, limit: pageSize, cursor: cursor)
         }
     }
@@ -939,16 +1101,47 @@ struct MenuBarDropdownView: View {
         }
     }
 
+    // MARK: - Links
+
+    private var linkRecords: [ClipboardRecord] { pages[.link]?.records ?? [] }
+
+    private var linkList: some View {
+        let records = linkRecords
+        let selected = selectedItemID
+        return Group {
+            if records.isEmpty {
+                pagedEmptyState(.link, icon: "link", empty: L("暂无链接记录", "No link items"), noMatch: L("没有匹配的链接", "No matching links"))
+            } else {
+                selectionScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(records) { record in
+                            Button {
+                                onPaste(record)
+                            } label: {
+                                textRow(record, isSelected: selected == record.id)
+                            }
+                            .buttonStyle(.plain)
+                            .id(record.id)
+                            .folderFlyout(grid: folderGrid, appState: appState, anchor: record.id)
+                            .contextMenu { recordMenu(record) }
+                        }
+                        pagingFooter(.link)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Images
 
-    private var imageRecords: [ClipboardRecord] { pages[.images]?.records ?? [] }
+    private var imageRecords: [ClipboardRecord] { pages[.image]?.records ?? [] }
 
     private var imageGrid: some View {
         let records = imageRecords
         let selected = selectedItemID
         return Group {
             if records.isEmpty {
-                pagedEmptyState(.images, icon: "photo", empty: L("暂无图片记录", "No image items"), noMatch: L("没有匹配的图片", "No matching images"))
+                pagedEmptyState(.image, icon: "photo", empty: L("暂无图片记录", "No image items"), noMatch: L("没有匹配的图片", "No matching images"))
             } else {
                 selectionScrollView {
                     LazyVStack(spacing: 0) {
@@ -977,7 +1170,7 @@ struct MenuBarDropdownView: View {
                             }
                         }
                         .padding(mediaPadding)
-                        pagingFooter(.images)
+                        pagingFooter(.image)
                     }
                 }
             }
@@ -1254,7 +1447,7 @@ struct MenuBarDropdownView: View {
                 externalLink: record.urlString.flatMap(URL.init(string:)),
                 dueDate: nil,
                 priority: .normal
-            ) {
+            ), visibleTabs.contains(.todos) {
                 switchTab(to: .todos)
             }
         } label: {
@@ -1262,7 +1455,8 @@ struct MenuBarDropdownView: View {
         }
         if let content = QRCodeFactory.defaultContent(from: record) {
             Button {
-                if (try? appState.createQRCode(from: record, content: content)) != nil {
+                if (try? appState.createQRCode(from: record, content: content)) != nil,
+                   visibleTabs.contains(.qrCodes) {
                     switchTab(to: .qrCodes)
                 }
             } label: {
@@ -1289,9 +1483,11 @@ struct MenuBarDropdownView: View {
     /// 当前分类对应的删除范围；待办和二维码不提供批量删除。
     private var deleteScope: HistoryDeleteConfirmation.Scope? {
         switch selectedTab {
+        case .all: .all
         case .favorites: .favorites
-        case .text: .kind(.textAndLink)
-        case .images: .kind(.image)
+        case .text: .kind(.text)
+        case .link: .kind(.link)
+        case .image: .kind(.image)
         case .todos, .qrCodes: nil
         }
     }

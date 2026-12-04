@@ -346,6 +346,12 @@ public struct AppSettings: Equatable, Sendable {
     public var themeSurfaceSolidity: [AppTheme: Double] = [:]
     /// 历史面板自定义背景图配置（晾衣架取景窗 / 标准卡片栏底图）。
     public var panelBackdrop: PanelBackdropSettings = .default
+    /// 历史面板自定义标签页顺序与显隐配置。
+    public var historyTabs: HistoryTabSettings = .default
+    /// 待办快捷键是否在历史面板内直接打开待办标签页（仅当待办标签页可见时生效）。
+    public var openTodoInHistoryPanel: Bool = false
+    /// 上一次打开历史面板时所在的标签页。
+    public var lastHistoryTab: HistoryFilter? = nil
 
     /// 当前主题的表面不透明度（0 = 主题原样，1 = 完全不透明）。
     public var surfaceSolidity: Double {
@@ -398,6 +404,9 @@ public struct AppSettings: Equatable, Sendable {
         historyPanelPlacement: HistoryPanelPlacement = .bottom,
         todoPanelPlacement: TodoPanelPlacement = .right,
         panelBackdrop: PanelBackdropSettings = .default,
+        historyTabs: HistoryTabSettings = .default,
+        openTodoInHistoryPanel: Bool = false,
+        lastHistoryTab: HistoryFilter? = nil,
         appearance: AppAppearance? = nil
     ) {
         self.historyLimits = historyLimits ?? ClipboardHistoryLimits(
@@ -439,6 +448,17 @@ public struct AppSettings: Equatable, Sendable {
         self.historyPanelPlacement = historyPanelPlacement
         self.todoPanelPlacement = todoPanelPlacement
         self.panelBackdrop = panelBackdrop.clamped()
+        self.historyTabs = historyTabs
+        self.openTodoInHistoryPanel = openTodoInHistoryPanel
+        self.lastHistoryTab = lastHistoryTab
+        normalizeHistoryTabs()
+    }
+
+    public mutating func normalizeHistoryTabs() {
+        historyTabs = historyTabs.normalized()
+        if !historyTabs.containsTodos {
+            openTodoInHistoryPanel = false
+        }
     }
 }
 
@@ -454,6 +474,8 @@ public struct AppSettingsChange: Equatable, Sendable {
     public var languageChanged = false
     /// 历史面板自定义背景图配置变化时需要同步背景缓存。
     public var panelBackdropChanged = false
+    /// 历史面板标签页顺序、显隐或待办快捷键路由配置变化。
+    public var historyTabsChanged = false
     public var appearanceChanged: Bool {
         get { themeChanged }
         set { themeChanged = newValue }
@@ -510,6 +532,9 @@ public struct AppSettingsChange: Equatable, Sendable {
             || previous.todoPanelPlacement != next.todoPanelPlacement
         languageChanged = previous.language != next.language
         panelBackdropChanged = previous.panelBackdrop != next.panelBackdrop
+        historyTabsChanged =
+            previous.historyTabs != next.historyTabs
+            || previous.openTodoInHistoryPanel != next.openTodoInHistoryPanel
     }
 }
 

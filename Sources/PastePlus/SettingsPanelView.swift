@@ -376,7 +376,12 @@ struct SettingsPanelView: View {
 
                 SettingsDivider()
 
-                SettingsRow(title: L("待办面板位置", "Todo Panel Position")) {
+                SettingsRow(
+                    title: L("待办面板位置", "Todo Panel Position"),
+                    detail: appState.settings.openTodoInHistoryPanel
+                        ? L("待办快捷键当前在历史面板中打开；独立待办面板仍按此位置停靠。", "Todos shortcut currently opens in History; standalone Todo panel still docks here.")
+                        : nil
+                ) {
                     SettingsSegmentedPicker(
                         selection: todoPanelPlacementBinding,
                         options: [
@@ -386,6 +391,8 @@ struct SettingsPanelView: View {
                     )
                 }
             }
+
+            HistoryTabsSettingsView(appState: appState)
 
             SettingsGroup(title: L("文件保存", "File Saving")) {
                 SettingsRow(
@@ -1471,6 +1478,17 @@ struct SettingsPanelView: View {
 
                 SettingsDivider()
 
+                SettingsRow(
+                    title: L("在历史面板中打开待办", "Open Todos in History Panel"),
+                    detail: openTodoInHistoryShortcutDetail,
+                    isEnabled: appState.settings.historyTabs.containsTodos
+                ) {
+                    SettingsToggle(isOn: openTodoInHistoryPanelBinding)
+                        .disabled(!appState.settings.historyTabs.containsTodos)
+                }
+
+                SettingsDivider()
+
                 SettingsRow(title: L("拼图快捷键", "Collage Shortcut")) {
                     ShortcutRecorderView(hotKey: assignmentBinding(for: .collage))
                         .frame(width: 170, height: 28)
@@ -2222,6 +2240,37 @@ struct SettingsPanelView: View {
         } set: { value in
             appState.updateSettings { $0.todoPanelPlacement = value }
         }
+    }
+
+    private var openTodoInHistoryPanelBinding: Binding<Bool> {
+        Binding {
+            appState.settings.openTodoInHistoryPanel && appState.settings.historyTabs.containsTodos
+        } set: { value in
+            appState.updateSettings {
+                $0.openTodoInHistoryPanel = value
+                $0.normalizeHistoryTabs()
+            }
+        }
+    }
+
+    private var openTodoInHistoryShortcutDetail: String {
+        guard appState.settings.historyTabs.containsTodos else {
+            return L(
+                "「待办」标签当前已隐藏，请先在「通用 › 历史面板标签栏」中开启。",
+                "The Todos tab is currently hidden. Enable it in General › History Panel Tabs first."
+            )
+        }
+        if appState.settings.todoHotKey.isAssigned {
+            let key = appState.settings.todoHotKey.displayString
+            return L(
+                "使用待办全局快捷键（\(key)）时，改为打开历史面板并自动选中「待办」标签。",
+                "Pressing the Todos global shortcut (\(key)) opens the History panel and selects the Todos tab."
+            )
+        }
+        return L(
+            "使用待办全局快捷键时，改为打开历史面板并自动选中「待办」标签。",
+            "Pressing the Todos global shortcut opens the History panel and selects the Todos tab."
+        )
     }
 
     private func historyPanelStyleTitle(_ style: HistoryPanelStyle) -> String {

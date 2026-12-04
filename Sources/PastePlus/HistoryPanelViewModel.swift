@@ -92,6 +92,9 @@ final class HistoryPanelViewModel: ObservableObject {
         onAutoHideSuspensionChange: @escaping (Bool) -> Void = { _ in }
     ) {
         self.appState = appState
+        let initialFilter = appState.currentResolvedHistoryTab
+        self.selectedFilter = initialFilter
+        self.displayedFilter = initialFilter
         self.onPaste = onPaste
         self.onPasteDerived = onPasteDerived ?? onPaste
         self.onViewTodos = onViewTodos
@@ -115,6 +118,49 @@ final class HistoryPanelViewModel: ObservableObject {
         folderGrid.onToggleCollecting = { [weak self] folder in self?.toggleCollecting(folder) }
         folderGrid.onToggleFavorite = { [weak self] record in self?.toggleFavorite(record) }
         folderGrid.onExport = { [weak self] folder in self?.exportGroup(folder) }
+    }
+
+    // MARK: - Tabs
+
+    var visibleFilters: [HistoryFilter] {
+        appState.settings.historyTabs.visibleTabs
+    }
+
+    var defaultFilter: HistoryFilter {
+        appState.settings.historyTabs.defaultTab
+    }
+
+    var defaultReturnFilter: HistoryFilter {
+        appState.settings.historyTabs.defaultReturnTab
+    }
+
+    func syncSelectedFilterWithSettings() {
+        let resolved = appState.settings.historyTabs.resolvedTab(for: selectedFilter)
+        guard resolved != selectedFilter else { return }
+        selectedFilter = resolved
+        closeFolder()
+        if !canMultiSelect {
+            exitMultiSelect()
+        }
+        rebuildDisplayedRecords()
+        requestDatabasePage()
+        ensureValidSelection()
+    }
+
+    func applyRequestedTab(_ tab: HistoryFilter) {
+        guard visibleFilters.contains(tab) else { return }
+        closeFolder()
+        detachedSelection = nil
+        inspectorMode = nil
+        cancelDeleteConfirmation()
+        if !tab.allowsRecordSelection {
+            exitMultiSelect()
+        }
+        selectedFilter = tab
+        clearSearch(immediate: true)
+        rebuildDisplayedRecords()
+        requestDatabasePage()
+        selectFirstRecord()
     }
 
     // MARK: - Selection
@@ -519,10 +565,13 @@ final class HistoryPanelViewModel: ObservableObject {
     // MARK: - Lifecycle
 
     /// 面板重新显示时重置到干净状态。
-    func resetForPresentation() {
+    func resetForPresentation(requestedTab: HistoryFilter? = nil) {
         isDismissingAfterPaste = false
+        let targetFilter = appState.settings.historyTabs.resolvedTab(
+            for: requestedTab ?? appState.lastHistoryTab ?? selectedFilter
+        )
+        selectedFilter = targetFilter
         clearSearch(immediate: true)
-        selectedFilter = .all
         closeFolder()
         detachedSelection = nil
         exitMultiSelect()
@@ -545,8 +594,8 @@ final class HistoryPanelViewModel: ObservableObject {
     }
 
     /// 晾衣架重新显示时复用上次的分类、搜索词、选中项与滚动位置，
-    /// 只清理临时浮层与提示，避免切回「全部」触发异步查库与整排重建卡顿。
-    func resumeForPresentation() {
+    /// 只清理临时浮层与提示，避免切回默认标签触发异步查库与整排重建卡顿。
+    func resumeForPresentation(requestedTab: HistoryFilter? = nil) {
         unfreezeAfterDismissIfNeeded()
         closeFolder()
         if detachedSelection != nil {
@@ -564,32 +613,51 @@ final class HistoryPanelViewModel: ObservableObject {
         if deleteConfirmation != nil {
             cancelDeleteConfirmation()
         }
-        if selectedFilter.showsHistoryRecords {
-            let expected = currentHistoryQuery()
-            if appState.loadedHistoryQuery != expected {
-                requestDatabasePage()
-            } else if displayedFilter != selectedFilter {
-                rebuildDisplayedRecords()
-            }
-        } else if displayedFilter != selectedFilter {
+        if let requestedTab, visibleFilters.contains(requestedTab) {
+            selectedFilter = requestedTab
+            clearSearch(immediate: true)
             rebuildDisplayedRecords()
+            requestDatabasePage()
+            selectFirstRecord()
+        } else {
+            let resolved = appState.settings.historyTabs.resolvedTab(
+                for: appState.lastHistoryTab ?? selectedFilter
+            )
+            if selectedFilter != resolved {
+                selectedFilter = resolved
+                rebuildDisplayedRecords()
+                requestDatabasePage()
+                selectFirstRecord()
+            } else {
+                if selectedFilter.showsHistoryRecords {
+                    let expected = currentHistoryQuery()
+                    if appState.loadedHistoryQuery != expected {
+                        requestDatabasePage()
+                    } else if displayedFilter != selectedFilter {
+                        rebuildDisplayedRecords()
+                    }
+                } else if displayedFilter != selectedFilter {
+                    rebuildDisplayedRecords()
+                }
+                ensureValidSelection()
+            }
         }
-        ensureValidSelection()
         searchFocusRequestID &+= 1
     }
 
-    /// 回到「全部」分类、清空搜索并滚回最新一条记录。
+    /// 回到默认返回分类、清空搜索并滚回最新一条记录。
     func returnToLatest() {
-        let wasDefaultAll = selectedFilter == .all
+        let targetFilter = defaultReturnFilter
+        let wasAtTarget = selectedFilter == targetFilter
             && searchText.isEmpty
             && debouncedSearchText.isEmpty
-        if selectedFilter != .all {
-            selectedFilter = .all
+        if selectedFilter != targetFilter {
+            selectedFilter = targetFilter
         }
         if !searchText.isEmpty || !debouncedSearchText.isEmpty {
             clearSearch(immediate: true)
-        } else if wasDefaultAll {
-            // 已经在「全部」且无搜索时不会触发查库换代，主动递增让横向列表滚回起点。
+        } else if wasAtTarget {
+            // 已经在目标分类且无搜索时不会触发查库换代，主动递增让横向列表滚回起点。
             requestDatabasePage()
             resultsRevision &+= 1
         }
@@ -602,12 +670,18 @@ final class HistoryPanelViewModel: ObservableObject {
     }
 
     /// 筛选循环，供工具条与快捷键共用。
-    func cycleFilter() {
-        let filters = HistoryFilter.allCases
-        guard let index = filters.firstIndex(of: selectedFilter) else {
-            selectedFilter = .all
-            return
+    func cycleFilter(by offset: Int = 1) {
+        selectedFilter = appState.settings.historyTabs.advancedTab(from: selectedFilter, by: offset)
+    }
+
+    @discardableResult
+    func selectShortcutTab(keyCode: UInt16) -> Bool {
+        guard let number = HistoryFilter.fromShortcutKeyCode(keyCode) else {
+            return false
         }
-        selectedFilter = filters[(index + 1) % filters.count]
+        if let target = appState.settings.historyTabs.tab(atShortcutNumber: number) {
+            selectedFilter = target
+        }
+        return true
     }
 }

@@ -152,11 +152,20 @@ struct ClotheslineHistoryPanelView: View {
             scheduleIntroEnd()
         }
         .onChange(of: appState.historyPresentationID) {
-            model.resumeForPresentation()
+            model.resumeForPresentation(requestedTab: appState.consumePendingHistoryTab())
             setToolbarExpanded(false, animated: false)
             scheduleIntroEnd()
         }
+        .onChange(of: appState.historyTabRequestID) {
+            if let tab = appState.consumeRequestedHistoryTab() {
+                model.applyRequestedTab(tab)
+            }
+        }
+        .onChange(of: appState.settings.historyTabs) {
+            model.syncSelectedFilterWithSettings()
+        }
         .onChange(of: model.selectedFilter) {
+            appState.rememberHistoryTab(model.selectedFilter)
             model.closeFolder()
             if !model.canMultiSelect { model.exitMultiSelect() }
             model.requestDatabasePage()
@@ -471,7 +480,7 @@ struct ClotheslineHistoryPanelView: View {
                 .transition(.opacity)
         } else {
             HStack(spacing: 5) {
-                if model.selectedFilter != .all {
+                if model.selectedFilter != model.defaultFilter {
                     activeFilterChip(model.selectedFilter)
                 }
                 if PanelDesign.isSakuraClothesline {
@@ -520,7 +529,7 @@ struct ClotheslineHistoryPanelView: View {
     private var expandedActions: some View {
         HStack(spacing: 12) {
             HStack(spacing: PanelDesign.spacingXS) {
-                ForEach(HistoryFilter.allCases) { filter in
+                ForEach(model.visibleFilters) { filter in
                     PanelFilterButton(
                         title: filter.title,
                         tint: filter.tint,
@@ -945,13 +954,8 @@ struct ClotheslineHistoryPanelView: View {
             case 3:
                 model.searchFocusRequestID &+= 1
                 return true
-            case 18, 19, 20, 21:
-                let filters: [HistoryFilter] = [.all, .text, .link, .image]
-                let index = Int(event.keyCode - 18)
-                if filters.indices.contains(index) {
-                    model.selectedFilter = filters[index]
-                }
-                return true
+            case 18, 19, 20, 21, 23, 22, 26:
+                return model.selectShortcutTab(keyCode: event.keyCode)
             case 45:
                 model.openInspector(.todo)
                 return true
@@ -995,7 +999,7 @@ struct ClotheslineHistoryPanelView: View {
         }
 
         if event.keyCode == 48, !event.isEditingText || model.isSearchFocused {
-            model.cycleFilter()
+            model.cycleFilter(by: modifiers.contains(.shift) ? -1 : 1)
             return true
         }
 
