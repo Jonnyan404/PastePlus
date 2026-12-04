@@ -149,3 +149,12 @@ PastePlus is developed and maintained independently by **Kairos**. Source code a
 - The **PastePlus** name, official icons, Bundle ID (`local.pasteplus`), and official update feeds are reserved under GPLv3 §7(e) — see [`TRADEMARK.md`](TRADEMARK.md).
 - Third-party open-source notices are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 - External contributions require agreeing to our CLA — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Community
+
+Scan with WeChat to join the **PastePlus@早早集市** user group for feedback, discussion, and release updates.
+
+<p>
+  <img src="docs/assets/wechat-group-qr.png" alt="WeChat Group QR Code: PastePlus@早早集市" width="240" /><br />
+  <sub>WeChat group: <strong>PastePlus@早早集市</strong></sub>
+</p>

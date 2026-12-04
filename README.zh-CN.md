@@ -138,3 +138,12 @@ PastePlus 由独立开发者 **Kairos** 长期维护，源码与 GitHub Releases
 - `PastePlus` 名称、官方图标、Bundle ID（`local.pasteplus`）及官方更新源受 GPLv3 §7(e) 商标条款保留，详见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 第三方依赖许可清单见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
 - 提交外部 PR 需同意贡献者许可协议（CLA），详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+## 交流群
+
+微信扫码加入 **PastePlus@早早集市** 用户交流群，欢迎反馈问题、分享用法与获取更新通知。
+
+<p>
+  <img src="docs/assets/wechat-group-qr.png" alt="微信交流群二维码：PastePlus@早早集市" width="240" /><br />
+  <sub>微信群聊：<strong>PastePlus@早早集市</strong></sub>
+</p>
