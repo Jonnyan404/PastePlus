@@ -122,15 +122,44 @@ bash windows/scripts/check-on-mac.sh
 
 更多 Windows 架构与 Native AOT 构建细节见 [windows/README.md](windows/README.md)。
 
-## 赞助支持、商业授权与定制开发
+## 赞助支持、交流群与商业授权
 
-PastePlus 由独立开发者 **Kairos** 长期维护，源码与 GitHub Releases 遵循 GPLv3 永久免费开源。
+PastePlus 由独立开发者 **Kairos** 长期维护，源码与 GitHub Releases 遵循 GPLv3 永久免费开源。如果它提升了你的日常效率，欢迎点个 Star、进群交流，或请作者喝杯咖啡。
 
-- **支持作者**：
-  - 国内（微信 / 支付宝）：[爱发电](https://ifdian.net/a/k7airos)
-- **商业双授权 & 原生桌面定制**：
-  如果你的团队需要 **商业闭源授权**（绕开 GPLv3 开源传染要求用于商业产品/商店分发），或有 **macOS（Swift）/ Windows（C# WinUI 3）原生桌面应用定制开发**需求，欢迎发邮件联系：**`ancient1@agent.qq.com`**。
-- **更多作品**：访问 [pasteplus.akang.store](https://pasteplus.akang.store) 与 [akang.store](https://akang.store)。
+<div align="center">
+  <table>
+    <thead>
+      <tr>
+        <th align="center" width="360">☕ 赞助支持</th>
+        <th align="center" width="360">💬 微信交流群</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td align="center" valign="top" width="360">
+          <img src="docs/assets/wechat-sponsor-qr.jpg" alt="微信赞赏码：给阿康赞赏" height="260" /><br />
+          <sub><strong>微信赞赏码</strong> · 扫码请阿康喝杯咖啡</sub><br /><br />
+          <a href="https://ifdian.net/a/k7airos"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-%E5%BE%AE%E4%BF%A1%20%2F%20%E6%94%AF%E4%BB%98%E5%AE%9D-946CE6" alt="爱发电赞助（微信 / 支付宝）" /></a>
+        </td>
+        <td align="center" valign="top" width="360">
+          <img src="docs/assets/wechat-group-qr.png" alt="微信交流群二维码：PastePlus@早早集市" height="260" /><br />
+          <sub><strong>PastePlus@早早集市</strong> · 反馈 · 交流 · 更新通知</sub><br /><br />
+          <a href="https://github.com/k7airos/PastePlus/issues"><img src="https://img.shields.io/badge/%E4%BA%8C%E7%BB%B4%E7%A0%81%E8%BF%87%E6%9C%9F%3F-GitHub%20Issues-111827" alt="二维码过期？提交 Issue" /></a>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+> **商业双授权 & 原生桌面定制**：如果你的团队需要 **商业闭源授权**（绕开 GPLv3 开源传染要求用于商业产品/商店分发），或有 **macOS（Swift）/ Windows（C# WinUI 3）原生桌面应用定制开发**需求，欢迎发邮件联系 **`ancient1@agent.qq.com`**。
+
+<p align="center">
+  <a href="https://pasteplus.akang.store"><img src="https://img.shields.io/badge/%E4%BA%A4%E4%BA%92%E5%AE%98%E7%BD%91-pasteplus.akang.store-750EE4" alt="交互官网" /></a>
+  <a href="https://akang.store"><img src="https://img.shields.io/badge/%E6%9B%B4%E5%A4%9A%E4%BD%9C%E5%93%81-akang.store-111827" alt="早早集市" /></a>
+  <a href="mailto:ancient1@agent.qq.com"><img src="https://img.shields.io/badge/%E5%95%86%E5%8A%A1%E5%90%88%E4%BD%9C-ancient1%40agent.qq.com-0078D4" alt="商务合作邮箱" /></a>
+</p>
+
+---
 
 ## 开源协议与商标声明
 
@@ -138,12 +167,3 @@ PastePlus 由独立开发者 **Kairos** 长期维护，源码与 GitHub Releases
 - `PastePlus` 名称、官方图标、Bundle ID（`local.pasteplus`）及官方更新源受 GPLv3 §7(e) 商标条款保留，详见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 第三方依赖许可清单见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。
 - 提交外部 PR 需同意贡献者许可协议（CLA），详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
-
-## 交流群
-
-微信扫码加入 **PastePlus@早早集市** 用户交流群，欢迎反馈问题、分享用法与获取更新通知。
-
-<p>
-  <img src="docs/assets/wechat-group-qr.png" alt="微信交流群二维码：PastePlus@早早集市" width="240" /><br />
-  <sub>微信群聊：<strong>PastePlus@早早集市</strong></sub>
-</p>

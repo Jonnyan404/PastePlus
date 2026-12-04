@@ -134,14 +134,44 @@ bash windows/scripts/check-on-mac.sh
 
 See [windows/README.md](windows/README.md) for Windows AOT publishing and architecture details.
 
-## Support, Sponsors & Commercial Licensing
+## Support, Community & Commercial Licensing
 
-PastePlus is developed and maintained independently by **Kairos**. Source code and official GitHub Releases are free under GPLv3.
+PastePlus is developed and maintained independently by **Kairos**. Source code and official GitHub Releases are free under GPLv3 — if it helps your workflow, consider leaving a star, joining the group, or buying me a coffee.
 
-- **Sponsor Development:** [Afdian (爱发电)](https://ifdian.net/a/k7airos) (WeChat Pay / Alipay)
-- **Commercial Dual Licensing & Custom Native Development:**
-  Need a **commercial license** (to embed or redistribute PastePlus in a closed-source product without GPLv3 obligations) or looking for **custom native macOS (Swift) / Windows (C# WinUI 3)** desktop engineering? Email **`ancient1@agent.qq.com`**.
-- **More Projects:** Explore [pasteplus.akang.store/en](https://pasteplus.akang.store/en) and [akang.store](https://akang.store).
+<div align="center">
+  <table>
+    <thead>
+      <tr>
+        <th align="center" width="360">☕ Sponsor Development</th>
+        <th align="center" width="360">💬 WeChat User Group</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td align="center" valign="top" width="360">
+          <img src="docs/assets/wechat-sponsor-qr.jpg" alt="WeChat Reward QR Code" height="260" /><br />
+          <sub><strong>WeChat Reward Code</strong> · Scan to buy Kairos a coffee</sub><br /><br />
+          <a href="https://ifdian.net/a/k7airos"><img src="https://img.shields.io/badge/Afdian-WeChat%20%2F%20Alipay-946CE6" alt="Sponsor on Afdian (WeChat Pay / Alipay)" /></a>
+        </td>
+        <td align="center" valign="top" width="360">
+          <img src="docs/assets/wechat-group-qr.png" alt="WeChat Group QR Code: PastePlus@早早集市" height="260" /><br />
+          <sub><strong>PastePlus@早早集市</strong> · Feedback · Tips · Updates</sub><br /><br />
+          <a href="https://github.com/k7airos/PastePlus/issues"><img src="https://img.shields.io/badge/QR%20Expired%3F-Open%20an%20Issue-111827" alt="QR Expired? Open an Issue" /></a>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+> **Commercial Dual Licensing & Custom Native Development:** Need a **commercial license** (to embed or redistribute PastePlus in a closed-source product without GPLv3 obligations) or looking for **custom native macOS (Swift) / Windows (C# WinUI 3)** desktop engineering? Email **`ancient1@agent.qq.com`**.
+
+<p align="center">
+  <a href="https://pasteplus.akang.store/en"><img src="https://img.shields.io/badge/Website-pasteplus.akang.store-750EE4" alt="PastePlus Website" /></a>
+  <a href="https://akang.store"><img src="https://img.shields.io/badge/More%20Projects-akang.store-111827" alt="akang.store" /></a>
+  <a href="mailto:ancient1@agent.qq.com"><img src="https://img.shields.io/badge/Business-ancient1%40agent.qq.com-0078D4" alt="Business Email" /></a>
+</p>
+
+---
 
 ## License & Trademarks
 
@@ -149,12 +179,3 @@ PastePlus is developed and maintained independently by **Kairos**. Source code a
 - The **PastePlus** name, official icons, Bundle ID (`local.pasteplus`), and official update feeds are reserved under GPLv3 §7(e) — see [`TRADEMARK.md`](TRADEMARK.md).
 - Third-party open-source notices are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 - External contributions require agreeing to our CLA — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
-## Community
-
-Scan with WeChat to join the **PastePlus@早早集市** user group for feedback, discussion, and release updates.
-
-<p>
-  <img src="docs/assets/wechat-group-qr.png" alt="WeChat Group QR Code: PastePlus@早早集市" width="240" /><br />
-  <sub>WeChat group: <strong>PastePlus@早早集市</strong></sub>
-</p>
