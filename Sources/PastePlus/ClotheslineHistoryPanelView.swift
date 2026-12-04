@@ -82,142 +82,179 @@ struct ClotheslineHistoryPanelView: View {
 
     var body: some View {
         let _ = theme.revision
-        GeometryReader { geometry in
-            ZStack(alignment: .top) {
-                rail
+        panelVisual
+    }
 
-                // 悬浮工具控件：默认收成小胶囊，悬停或点击时展开。
-                toolbar
+    // MARK: - body 分段
+    //
+    // 下面几个计算属性原先是同一个表达式里串联的三十多个修饰符。Swift 6.2 的约束求解器
+    // 在这种规模下会报 `unable to type-check this expression in reasonable time`，
+    // 因此按语义切成若干段（每段不超过十个修饰符）。
+    // 修饰符的应用顺序与拆分前逐条一致，渲染结果不变。
 
-                if model.inspectorMode != nil {
-                    inspectorLayer
-                }
+    /// 视觉修饰：拖拽淡出、配色、背景与动画。
+    private var panelVisual: some View {
+        panelLifecycle
+            // 拖拽期间面板淡出，让用户看清并命中下层应用。
+            .opacity(dragState.isDragging ? 0.25 : 1)
+            .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: dragState.isDragging)
+            // 晾衣架形态不使用 premiumPanelBackground，背景保持真透明，
+            // 透出下层应用。窗口本身已经是 clear 底且 isOpaque = false。
+            .background(Color.clear)
+            .appColorScheme()
+            .background(KeyboardHandlingView(onKeyDown: handleKey))
+            .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.inspectorMode)
+            .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: model.deleteConfirmation != nil)
+            .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.feedback)
+            .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: appState.clipboardFeedback)
+    }
 
-                if model.deleteConfirmation != nil {
-                    deleteConfirmationLayer
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
-            .environment(\.panelBackdropViewportSize, geometry.size)
-            // 横幅要放在命中区域的收集范围之内，否则登记不上，按钮点击会穿透到下层应用。
-            .overlay(alignment: .bottom) {
-                feedbackOverlay
-            }
-            .coordinateSpace(name: ClotheslineCoordinateSpace.root)
+    /// 首屏装载与展示换代。
+    private var panelLifecycle: some View {
+        panelSelectionChanges
             .onAppear {
-                backdropStore.prepare(viewportSize: geometry.size, displayScale: displayScale)
+                model.rebuildDisplayedRecords()
+                model.requestDatabasePage()
+                if model.selectedItemID == nil {
+                    model.selectFirstRecord()
+                }
+                // 首次创建时还没有展示换代，搜索框要在这里主动聚焦；下一轮再请求，等它挂进窗口。
+                Task { @MainActor in
+                    model.searchFocusRequestID &+= 1
+                }
+                scheduleIntroEnd()
             }
-            .onChange(of: geometry.size) { _, newSize in
-                backdropStore.prepare(viewportSize: newSize, displayScale: displayScale)
+            .onChange(of: appState.historyPresentationID) {
+                model.resumeForPresentation()
+                setToolbarExpanded(false, animated: false)
+                scheduleIntroEnd()
             }
-            .onChange(of: displayScale) { _, newScale in
-                backdropStore.prepare(viewportSize: geometry.size, displayScale: newScale)
+            .onChange(of: model.selectedFilter) {
+                model.closeFolder()
+                if !model.canMultiSelect { model.exitMultiSelect() }
+                model.requestDatabasePage()
             }
-            .onChange(of: isPanelVisible) { _, visible in
-                if visible {
+            .onChange(of: model.searchText) {
+                model.scheduleSearchDebounce()
+            }
+            .onChange(of: model.debouncedSearchText) {
+                model.requestDatabasePage()
+            }
+    }
+
+    /// 选中项、检查器与多选状态的联动。
+    private var panelSelectionChanges: some View {
+        panelDataChanges
+            .onChange(of: appState.loadedHistoryQuery) {
+                // 结果换代整体放进一个动画事务：留下的卡片滑到新位置，增删的卡片淡入淡出。
+                withAnimation(reduceMotion ? nil : PanelDesign.panelAnimation) {
+                    model.resetResults()
+                }
+            }
+            .onChange(of: model.selectedItemID) {
+                if let mode = model.inspectorMode, !mode.isGroupEditor {
+                    model.resetInspectorForms()
+                }
+            }
+            .onChange(of: model.inspectorMode) {
+                updateAutoHideSuspension()
+                if model.inspectorMode != nil { setToolbarExpanded(true) }
+            }
+            .onChange(of: model.deleteConfirmation != nil) {
+                updateAutoHideSuspension()
+            }
+            .onChange(of: model.isMultiSelecting) {
+                if model.isMultiSelecting { setToolbarExpanded(true) }
+            }
+    }
+
+    /// 数据源变化触发的重建与自动收起判定。
+    private var panelDataChanges: some View {
+        panelLayout
+            .onChange(of: appState.records) {
+                model.rebuildDisplayedRecords()
+                model.ensureValidSelection()
+            }
+            .onChange(of: appState.todos) { model.sourceDataChanged() }
+            .onChange(of: appState.qrCodes) { model.sourceDataChanged() }
+            .onChange(of: appState.historyRevision) { model.reloadFolderMembers() }
+            .onChange(of: model.openFolderID) { updateAutoHideSuspension() }
+            .onChange(of: dragState.isDragging) { updateAutoHideSuspension() }
+            .onChange(of: isPanelVisible) {
+                // 面板收起时网格气泡跟着关掉，不留在屏幕上；同时在离屏后补齐粘贴冻结的顺序。
+                if !isPanelVisible {
+                    model.closeFolder()
+                    model.unfreezeAfterDismissIfNeeded()
+                }
+            }
+            .onChange(of: appState.groups) {
+                model.rebuildDisplayedRecords()
+                model.ensureValidSelection()
+            }
+            .onDisappear {
+                model.cancelPendingSearch()
+                collapseTask?.cancel()
+                collapseTask = nil
+                introTask?.cancel()
+                introTask = nil
+                // 视图消失说明面板被隐藏或形态被切换，进行中的拖放会话必须结束，
+                // 否则拖影会残留在屏幕上。
+                cancelActiveLift()
+                onAutoHideSuspensionChange(false)
+            }
+    }
+
+    /// 几何布局与背景铺底。
+    private var panelLayout: some View {
+        GeometryReader { geometry in
+            panelSurfaces
+                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+                .environment(\.panelBackdropViewportSize, geometry.size)
+                // 横幅要放在命中区域的收集范围之内，否则登记不上，按钮点击会穿透到下层应用。
+                .overlay(alignment: .bottom) {
+                    feedbackOverlay
+                }
+                .coordinateSpace(name: ClotheslineCoordinateSpace.root)
+                .onAppear {
                     backdropStore.prepare(viewportSize: geometry.size, displayScale: displayScale)
                 }
+                .onChange(of: geometry.size) { _, newSize in
+                    backdropStore.prepare(viewportSize: newSize, displayScale: displayScale)
+                }
+                .onChange(of: displayScale) { _, newScale in
+                    backdropStore.prepare(viewportSize: geometry.size, displayScale: newScale)
+                }
+                .onChange(of: isPanelVisible) { _, visible in
+                    if visible {
+                        backdropStore.prepare(viewportSize: geometry.size, displayScale: displayScale)
+                    }
+                }
+                .onChange(of: appState.settings.panelBackdrop) { _, _ in
+                    backdropStore.prepare(viewportSize: geometry.size, displayScale: displayScale)
+                }
+                .onPreferenceChange(ClotheslineHitRegionKey.self) { regions in
+                    // 登记 SwiftUI 坐标，换算到 AppKit 坐标由宿主视图在命中测试时现场做，
+                    // 这样面板高度变化后命中区依然准确。
+                    hitRegionStore.update(regions)
+                }
+        }
+    }
+
+    /// 面板图层：晾衣架、工具控件、检查器与删除确认浮层。
+    private var panelSurfaces: some View {
+        ZStack(alignment: .top) {
+            rail
+
+            // 悬浮工具控件：默认收成小胶囊，悬停或点击时展开。
+            toolbar
+
+            if model.inspectorMode != nil {
+                inspectorLayer
             }
-            .onChange(of: appState.settings.panelBackdrop) { _, _ in
-                backdropStore.prepare(viewportSize: geometry.size, displayScale: displayScale)
+
+            if model.deleteConfirmation != nil {
+                deleteConfirmationLayer
             }
-            .onPreferenceChange(ClotheslineHitRegionKey.self) { regions in
-                // 登记 SwiftUI 坐标，换算到 AppKit 坐标由宿主视图在命中测试时现场做，
-                // 这样面板高度变化后命中区依然准确。
-                hitRegionStore.update(regions)
-            }
-        }
-        // 拖拽期间面板淡出，让用户看清并命中下层应用。
-        .opacity(dragState.isDragging ? 0.25 : 1)
-        .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: dragState.isDragging)
-        // 晾衣架形态不使用 premiumPanelBackground，背景保持真透明，
-        // 透出下层应用。窗口本身已经是 clear 底且 isOpaque = false。
-        .background(Color.clear)
-        .appColorScheme()
-        .background(KeyboardHandlingView(onKeyDown: handleKey))
-        .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.inspectorMode)
-        .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: model.deleteConfirmation != nil)
-        .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.feedback)
-        .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: appState.clipboardFeedback)
-        .onAppear {
-            model.rebuildDisplayedRecords()
-            model.requestDatabasePage()
-            if model.selectedItemID == nil {
-                model.selectFirstRecord()
-            }
-            // 首次创建时还没有展示换代，搜索框要在这里主动聚焦；下一轮再请求，等它挂进窗口。
-            Task { @MainActor in
-                model.searchFocusRequestID &+= 1
-            }
-            scheduleIntroEnd()
-        }
-        .onChange(of: appState.historyPresentationID) {
-            model.resumeForPresentation()
-            setToolbarExpanded(false, animated: false)
-            scheduleIntroEnd()
-        }
-        .onChange(of: model.selectedFilter) {
-            model.closeFolder()
-            if !model.canMultiSelect { model.exitMultiSelect() }
-            model.requestDatabasePage()
-        }
-        .onChange(of: model.searchText) {
-            model.scheduleSearchDebounce()
-        }
-        .onChange(of: model.debouncedSearchText) {
-            model.requestDatabasePage()
-        }
-        .onChange(of: appState.loadedHistoryQuery) {
-            // 结果换代整体放进一个动画事务：留下的卡片滑到新位置，增删的卡片淡入淡出。
-            withAnimation(reduceMotion ? nil : PanelDesign.panelAnimation) {
-                model.resetResults()
-            }
-        }
-        .onChange(of: model.selectedItemID) {
-            if let mode = model.inspectorMode, !mode.isGroupEditor {
-                model.resetInspectorForms()
-            }
-        }
-        .onChange(of: model.inspectorMode) {
-            updateAutoHideSuspension()
-            if model.inspectorMode != nil { setToolbarExpanded(true) }
-        }
-        .onChange(of: model.deleteConfirmation != nil) {
-            updateAutoHideSuspension()
-        }
-        .onChange(of: model.isMultiSelecting) {
-            if model.isMultiSelecting { setToolbarExpanded(true) }
-        }
-        .onChange(of: appState.records) {
-            model.rebuildDisplayedRecords()
-            model.ensureValidSelection()
-        }
-        .onChange(of: appState.todos) { model.sourceDataChanged() }
-        .onChange(of: appState.qrCodes) { model.sourceDataChanged() }
-        .onChange(of: appState.historyRevision) { model.reloadFolderMembers() }
-        .onChange(of: model.openFolderID) { updateAutoHideSuspension() }
-        .onChange(of: dragState.isDragging) { updateAutoHideSuspension() }
-        .onChange(of: isPanelVisible) {
-            // 面板收起时网格气泡跟着关掉，不留在屏幕上；同时在离屏后补齐粘贴冻结的顺序。
-            if !isPanelVisible {
-                model.closeFolder()
-                model.unfreezeAfterDismissIfNeeded()
-            }
-        }
-        .onChange(of: appState.groups) {
-            model.rebuildDisplayedRecords()
-            model.ensureValidSelection()
-        }
-        .onDisappear {
-            model.cancelPendingSearch()
-            collapseTask?.cancel()
-            collapseTask = nil
-            introTask?.cancel()
-            introTask = nil
-            // 视图消失说明面板被隐藏或形态被切换，进行中的拖放会话必须结束，
-            // 否则拖影会残留在屏幕上。
-            cancelActiveLift()
-            onAutoHideSuspensionChange(false)
         }
     }
 
