@@ -96,3 +96,17 @@ public static class ClotheslineDropPolicy
         public static bool operator !=(SessionTracker left, SessionTracker right) => !left.Equals(right);
     }
 }
+
+/// <summary>晾衣架列表刷新或重开时的选中保留策略。</summary>
+public static class ClotheslineReopenPolicy
+{
+    /// <summary>允许的亚像素滚动误差（DIP）。</summary>
+    public const double LeadingScrollTolerance = 1;
+
+    /// <summary>
+    /// 用户仍停留在列表首位且未向右滚动时，返回 <c>false</c> 以跟随最新入库记录（index 0）；
+    /// 一旦用户选中了其他卡片或向右滚动过列表，返回 <c>true</c> 以保留原选中记录 ID。
+    /// </summary>
+    public static bool ShouldKeepSelection(int selectedIndex, double scrollOffset) =>
+        selectedIndex > 0 || (selectedIndex == 0 && scrollOffset > LeadingScrollTolerance);
+}

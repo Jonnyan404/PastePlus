@@ -874,8 +874,11 @@ public sealed partial class HistoryWindow : Window
             UpdateCollectingIndicator();
             _folderGrid?.Reload();
 
-            var previous = keepSelection ? SelectedItem?.Id : null;
-            var savedOffset = preserveScroll ? (_pendingScrollOffset ?? _scroller.HorizontalOffset) : 0;
+            var currentOffset = _pendingScrollOffset ?? _scroller.HorizontalOffset;
+            var savedOffset = preserveScroll ? currentOffset : 0;
+            var effectiveKeepSelection = keepSelection
+                && (!_clothesline || ClotheslineReopenPolicy.ShouldKeepSelection(_selected, currentOffset));
+            var previous = effectiveKeepSelection ? SelectedItem?.Id : null;
             var gen = ++_reloadGeneration;
             if (_selected >= 0 && _selected < _items.Count) SetCardSelected(_selected, false);
             // 筛选刷新不重挂带合成动画的晾衣架节点；原查询重开仍走整排复用。

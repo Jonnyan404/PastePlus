@@ -95,4 +95,17 @@ public class ClotheslineTests
         Assert.False(tracker.IsActive);
         Assert.False(tracker.Matches(second));
     }
+
+    [Fact]
+    public void ReopenSelectionFollowsHeadUnlessMovedOrScrolled()
+    {
+        Assert.False(ClotheslineReopenPolicy.ShouldKeepSelection(-1, 0));
+        Assert.False(ClotheslineReopenPolicy.ShouldKeepSelection(0, 0));
+        Assert.False(ClotheslineReopenPolicy.ShouldKeepSelection(0, 0.5));
+        Assert.False(ClotheslineReopenPolicy.ShouldKeepSelection(0, ClotheslineReopenPolicy.LeadingScrollTolerance));
+        Assert.True(ClotheslineReopenPolicy.ShouldKeepSelection(0, ClotheslineReopenPolicy.LeadingScrollTolerance + 0.1));
+        Assert.True(ClotheslineReopenPolicy.ShouldKeepSelection(0, 120));
+        Assert.True(ClotheslineReopenPolicy.ShouldKeepSelection(1, 0));
+        Assert.True(ClotheslineReopenPolicy.ShouldKeepSelection(2, 480));
+    }
 }
