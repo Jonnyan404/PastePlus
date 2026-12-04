@@ -565,10 +565,9 @@ struct ClotheslineSlotActions {
     var closeFolder: () -> Void
     /// 网格气泡弹出的方向：面板贴在底部时向上，贴在顶部时向下。
     var folderArrowEdge: Edge
-    var dragBegan: (HistoryPanelItem) -> Void
-    var dragEnded: (HistoryPanelItem, NSPoint, NSDragOperation) -> Void
+    var dragBegan: (HistoryPanelItem, UUID) -> Void
+    var dragEnded: (HistoryPanelItem, UUID, NSPoint, NSDragOperation, ClotheslineDropPolicy.EndReason) -> Void
     var dragFailed: () -> Void
-    var dragEndReason: (ClotheslineDropPolicy.EndReason) -> Void
     var contextMenuItems: (HistoryPanelItem) -> [NSMenuItem]
     /// 靠近列表末尾时请求下一页。
     var loadMore: () -> Void
@@ -700,12 +699,9 @@ struct ClotheslineSlotView: View {
                 clickID: item.stableUUID,
                 onSelect: { modifiers in actions.select(item, modifiers) },
                 onDoubleTap: { actions.activate(item) },
-                onDragBegan: { actions.dragBegan(item) },
-                onDragEnded: { point, operation in
-                    actions.dragEnded(item, point, operation)
-                },
-                onDragEndReason: { reason in
-                    actions.dragEndReason(reason)
+                onDragBegan: { sessionID in actions.dragBegan(item, sessionID) },
+                onDragEnded: { sessionID, point, operation, reason in
+                    actions.dragEnded(item, sessionID, point, operation, reason)
                 },
                 contextMenuItems: { actions.contextMenuItems(item) },
                 onHoverChange: { hovering in setHovering(hovering) },
@@ -894,8 +890,6 @@ struct ClotheslineRailView: View, Equatable {
     let playsIntro: Bool
     /// 结果换代序号，变化时列表回到起点。
     let resultsRevision: Int
-    /// 面板展示序号。变化时回到最新一张；列表本身不重建，卡片视图复用。
-    let presentationID: Int
     let emptySymbol: String
     let emptyTitle: String
     let emptyDetail: String
@@ -904,9 +898,6 @@ struct ClotheslineRailView: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 鼠标点中的卡片。用引用盒子而不是普通状态，记录它不会触发重绘。
     @State private var pointerSelection = ClotheslinePointerSelection()
-
-    /// 横杆起点端帽的滚动标识。
-    static let startID = "clothesline.rail.start"
 
     nonisolated static func == (lhs: ClotheslineRailView, rhs: ClotheslineRailView) -> Bool {
         lhs.selectedItemID == rhs.selectedItemID
@@ -918,7 +909,6 @@ struct ClotheslineRailView: View, Equatable {
             && lhs.liftedRotation == rhs.liftedRotation
             && lhs.playsIntro == rhs.playsIntro
             && lhs.resultsRevision == rhs.resultsRevision
-            && lhs.presentationID == rhs.presentationID
             && lhs.emptySymbol == rhs.emptySymbol
             && lhs.emptyTitle == rhs.emptyTitle
             && lhs.emptyDetail == rhs.emptyDetail
@@ -971,7 +961,6 @@ struct ClotheslineRailView: View, Equatable {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 0) {
                     ClotheslineRodEnd(isLeading: true)
-                        .id(ClotheslineRailView.startID)
                     ForEach(items) { item in
                         ClotheslineSlotView(
                             item: item,
@@ -993,14 +982,6 @@ struct ClotheslineRailView: View, Equatable {
                 .frame(height: ClotheslineLayout.railHeight, alignment: .top)
             }
             .frame(height: ClotheslineLayout.railHeight)
-            .onChange(of: presentationID) {
-                // 重新打开面板：不带动画地回到起点，和窗口滑入同时完成。
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    proxy.scrollTo(ClotheslineRailView.startID, anchor: .leading)
-                }
-            }
             .onChange(of: resultsRevision) {
                 // 新结果从头开始看；首项没变时选中不会变化，也要回到起点。
                 guard let first = items.first?.id else { return }

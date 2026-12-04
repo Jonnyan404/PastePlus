@@ -19,13 +19,12 @@ struct ClotheslineDragSourceView: NSViewRepresentable {
     /// 单击选中，带上按下时的修饰键，⌘ / ⇧ 点击用来多选。
     var onSelect: (NSEvent.ModifierFlags) -> Void
     var onDoubleTap: () -> Void
-    /// 拖拽开始回调，用于挂起面板自动隐藏并让面板淡出。
-    var onDragBegan: () -> Void
-    /// 拖拽结束回调，落点与系统给出的操作结果。
-    var onDragEnded: (NSPoint, NSDragOperation) -> Void
-    /// 拖放结束原因：用户取消还是目标拒收。两者必须区分，
-    /// 用户按 Esc 明确放弃时不应该把内容塞进别的应用。
-    var onDragEndReason: ((ClotheslineDropPolicy.EndReason) -> Void)?
+    /// 拖拽开始回调，带上本次会话标识，用于挂起面板自动隐藏并让面板淡出。
+    var onDragBegan: (UUID) -> Void
+    /// 拖拽结束回调：会话标识、落点、系统给出的操作结果与结束原因。
+    /// 结束原因与落点打包一起回调：用户按 Esc 明确放弃时不应该把内容塞进别的应用，
+    /// 也避免旧会话覆盖新会话的原因状态。
+    var onDragEnded: (UUID, NSPoint, NSDragOperation, ClotheslineDropPolicy.EndReason) -> Void
     /// 右键菜单项，由 SwiftUI 侧构造。
     var contextMenuItems: () -> [NSMenuItem]
     /// 鼠标悬停状态变化。拖拽源铺在卡片上会截获 hover，
@@ -43,7 +42,6 @@ struct ClotheslineDragSourceView: NSViewRepresentable {
         view.onDoubleTap = onDoubleTap
         view.onDragBegan = onDragBegan
         view.onDragEnded = onDragEnded
-        view.onDragEndReason = onDragEndReason
         view.contextMenuItems = contextMenuItems
         view.onHoverChange = onHoverChange
         view.onPressChange = onPressChange
@@ -58,7 +56,6 @@ struct ClotheslineDragSourceView: NSViewRepresentable {
         nsView.onDoubleTap = onDoubleTap
         nsView.onDragBegan = onDragBegan
         nsView.onDragEnded = onDragEnded
-        nsView.onDragEndReason = onDragEndReason
         nsView.contextMenuItems = contextMenuItems
         nsView.onHoverChange = onHoverChange
         nsView.onPressChange = onPressChange
@@ -75,9 +72,9 @@ final class DragSourceNSView: NSView {
     var clickID: UUID?
     var onSelect: (NSEvent.ModifierFlags) -> Void = { _ in }
     var onDoubleTap: () -> Void = {}
-    var onDragBegan: () -> Void = {}
+    var onDragBegan: (UUID) -> Void = { _ in }
     var onDragFailed: () -> Void = {}
-    var onDragEnded: (NSPoint, NSDragOperation) -> Void = { _, _ in }
+    var onDragEnded: (UUID, NSPoint, NSDragOperation, ClotheslineDropPolicy.EndReason) -> Void = { _, _, _, _ in }
     /// 右键菜单项，由 SwiftUI 侧构造。
     var contextMenuItems: () -> [NSMenuItem] = { [] }
     /// 鼠标悬停状态变化。拖拽源铺在卡片上会截获 hover，
@@ -94,9 +91,8 @@ final class DragSourceNSView: NSView {
 
     /// 拖放会话的持有者，避免会话在回调前被释放。
     private var draggingSession: NSDraggingSession?
-    /// 视图是否仍然有效。形态切换会拆解旧视图，
-    /// 但拖放会话仍持有它，回调必须先确认视图还活着。
-    private var isAlive = true
+    /// 当前正在进行的拖放会话标识，回传给上层判定该回调是否仍然有效。
+    private var activeDragID: UUID?
     /// 拖拽起点（视图坐标）。
     private var dragOrigin: NSPoint = .zero
     /// 是否已经越过拖拽阈值。
@@ -111,10 +107,6 @@ final class DragSourceNSView: NSView {
     private var isDoubleClickPress = false
     /// 上一次单击的按下。所有卡片共用：卡片视图在两次点击之间可能被重建。
     private static var lastPress: ClotheslineClickPolicy.Press?
-
-    /// 拖放结束时告知上层是「用户取消」还是「目标拒收」。
-    /// 两者必须区分：用户按 Esc 明确表示放弃，不应该把内容塞进别的应用。
-    var onDragEndReason: ((ClotheslineDropPolicy.EndReason) -> Void)?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -174,10 +166,14 @@ final class DragSourceNSView: NSView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        // 离开窗口即视为失效，之后的会话回调不应再触碰上层状态。
         if newWindow == nil {
-            isAlive = false
-            removeKeyMonitor()
+            isHovered = false
+            // 收藏夹气泡自动关闭或列表滚动回收卡片时，源视图会先离开窗口，
+            // 但 NSDraggingSession 仍在运行且结束时仍会回调 source。
+            // 保留键盘监视器直到会话结束，避免 Esc 取消失效。
+            if draggingSession == nil {
+                removeKeyMonitor()
+            }
         }
     }
 
@@ -268,6 +264,7 @@ final class DragSourceNSView: NSView {
     }
 
     private func beginDraggingSession(record: ClipboardRecord, event: NSEvent) {
+        guard window != nil, draggingSession == nil else { return }
         guard let items = ClotheslineDragPayload.draggingItems(for: record) else {
             onDragFailed()
             return
@@ -290,14 +287,23 @@ final class DragSourceNSView: NSView {
             return draggingItem
         }
 
-        onDragBegan()
+        let dragID = UUID()
+        activeDragID = dragID
+        onDragBegan(dragID)
+        guard window != nil else {
+            activeDragID = nil
+            onDragEnded(dragID, NSEvent.mouseLocation, [], .cancelledByUser)
+            return
+        }
         installKeyMonitor()
         let session = beginDraggingSession(
             with: draggingItems,
             event: event,
             source: self
         )
-        draggingSession = session
+        if activeDragID == dragID {
+            draggingSession = session
+        }
     }
 
     /// 拖放期间监听 Esc。系统取消拖放时不会给出额外信号，
@@ -344,17 +350,23 @@ extension DragSourceNSView: NSDraggingSource {
         operation: NSDragOperation
     ) {
         draggingSession = nil
+        hasExceededThreshold = false
         removeKeyMonitor()
-        // 形态切换会拆解旧视图，此时不应再回调上层。
-        guard isAlive else { return }
+        let reason: ClotheslineDropPolicy.EndReason = isCancelledByUser ? .cancelledByUser : .rejectedByTarget
+        isCancelledByUser = false
         // 拖放期间收不到鼠标进出事件，结束时光标多半已不在这张卡片上，
-        // 不复位的话卡片会一直保持悬停外观。
-        setHovered(false)
-        onPressChange(false)
-        onDragEndReason?(
-            isCancelledByUser ? .cancelledByUser : .rejectedByTarget
-        )
-        onDragEnded(screenPoint, operation)
+        // 不复位的话卡片会一直保持悬停外观；源视图已离窗时不再回写旧格子的 SwiftUI 状态。
+        if window != nil {
+            setHovered(false)
+            onPressChange(false)
+        } else {
+            isHovered = false
+        }
+        guard let dragID = activeDragID else { return }
+        activeDragID = nil
+        // 即使源视图已离开窗口（例如收藏夹气泡自动关闭），仍必须把结束回调交给上层；
+        // 面板隐藏或形态切换引起的过期会话由上层按会话标识忽略。
+        onDragEnded(dragID, screenPoint, operation, reason)
     }
 
     func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {}

@@ -153,7 +153,7 @@ final class HistoryPanelViewModel: ObservableObject {
     func rebuildDisplayedRecords() {
         guard !isDismissingAfterPaste else { return }
         displayedFilter = selectedFilter
-        displayedItems = HistoryPanelItems.items(HistoryPanelItems.Input(
+        let nextItems = HistoryPanelItems.items(HistoryPanelItems.Input(
             filter: selectedFilter,
             records: appState.records,
             groups: appState.groups,
@@ -161,6 +161,9 @@ final class HistoryPanelViewModel: ObservableObject {
             qrCodes: appState.qrCodes,
             query: debouncedSearchText
         ))
+        if nextItems != displayedItems {
+            displayedItems = nextItems
+        }
         rebuildGroupColors()
     }
 
@@ -176,7 +179,10 @@ final class HistoryPanelViewModel: ObservableObject {
     }
 
     func selectFirstRecord() {
-        selectedItemID = displayedItems.first?.id
+        let first = displayedItems.first?.id
+        if selectedItemID != first {
+            selectedItemID = first
+        }
     }
 
     func ensureValidSelection() {
@@ -245,13 +251,8 @@ final class HistoryPanelViewModel: ObservableObject {
         }
     }
 
-    func requestDatabasePage() {
-        // 待办、二维码、收藏夹都在内存里，直接换出新结果。
-        guard selectedFilter.showsHistoryRecords else {
-            resetResults()
-            return
-        }
-        let query = HistoryQuery(
+    private func currentHistoryQuery() -> HistoryQuery {
+        HistoryQuery(
             query: debouncedSearchText,
             kind: selectedFilter.queryKind,
             favoritesOnly: selectedFilter.favoritesOnly,
@@ -260,6 +261,15 @@ final class HistoryPanelViewModel: ObservableObject {
             offset: 0,
             limit: 200
         )
+    }
+
+    func requestDatabasePage() {
+        // 待办、二维码、收藏夹都在内存里，直接换出新结果。
+        guard selectedFilter.showsHistoryRecords else {
+            resetResults()
+            return
+        }
+        let query = currentHistoryQuery()
         // 从待办、二维码切回来时，数据库结果可能就是这一页，不会再触发换代，这里主动换出。
         // 只在列表确实显示着待办或二维码时才做：重新打开面板时多换一次会带出一次滚动动画。
         if appState.loadedHistoryQuery == query, !displayedFilter.showsHistoryRecords {
@@ -516,6 +526,67 @@ final class HistoryPanelViewModel: ObservableObject {
         requestDatabasePage()
         selectFirstRecord()
         searchFocusRequestID &+= 1
+    }
+
+    /// 面板收起动画结束后解除粘贴冻结，并在窗口不可见时补齐列表顺序，
+    /// 避免下次打开滑入瞬间才重排跳动。
+    func unfreezeAfterDismissIfNeeded() {
+        guard isDismissingAfterPaste else { return }
+        isDismissingAfterPaste = false
+        rebuildDisplayedRecords()
+        ensureValidSelection()
+    }
+
+    /// 晾衣架重新显示时复用上次的分类、搜索词、选中项与滚动位置，
+    /// 只清理临时浮层与提示，避免切回「全部」触发异步查库与整排重建卡顿。
+    func resumeForPresentation() {
+        unfreezeAfterDismissIfNeeded()
+        closeFolder()
+        if detachedSelection != nil {
+            detachedSelection = nil
+        }
+        if isMultiSelecting {
+            exitMultiSelect()
+        }
+        if inspectorMode != nil {
+            inspectorMode = nil
+        }
+        if feedback != nil {
+            feedback = nil
+        }
+        if deleteConfirmation != nil {
+            cancelDeleteConfirmation()
+        }
+        if selectedFilter.showsHistoryRecords {
+            let expected = currentHistoryQuery()
+            if appState.loadedHistoryQuery != expected {
+                requestDatabasePage()
+            } else if displayedFilter != selectedFilter {
+                rebuildDisplayedRecords()
+            }
+        } else if displayedFilter != selectedFilter {
+            rebuildDisplayedRecords()
+        }
+        ensureValidSelection()
+        searchFocusRequestID &+= 1
+    }
+
+    /// 回到「全部」分类、清空搜索并滚回最新一条记录。
+    func returnToLatest() {
+        let wasDefaultAll = selectedFilter == .all
+            && searchText.isEmpty
+            && debouncedSearchText.isEmpty
+        if selectedFilter != .all {
+            selectedFilter = .all
+        }
+        if !searchText.isEmpty || !debouncedSearchText.isEmpty {
+            clearSearch(immediate: true)
+        } else if wasDefaultAll {
+            // 已经在「全部」且无搜索时不会触发查库换代，主动递增让横向列表滚回起点。
+            requestDatabasePage()
+            resultsRevision &+= 1
+        }
+        selectFirstRecord()
     }
 
     func cancelPendingSearch() {

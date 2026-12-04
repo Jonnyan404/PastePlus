@@ -113,6 +113,7 @@ struct PastePlusCoreBehaviorTests {
         panelPresentationFramesFollowConfiguredEdge()
         historyFilterMapsToQueryRules()
         clotheslineDropPolicyDecidesOutcome()
+        clotheslineDragSessionTrackerValidatesActiveSession()
         clotheslineDoubleClickIgnoresMissingClickCount()
         clotheslineRodAnchorsAlignWithCells()
         historyPanelBodyHeightStaysWithinDrawer()
@@ -3065,6 +3066,31 @@ struct PastePlusCoreBehaviorTests {
             ),
             .cancelled
         )
+    }
+
+    private static func clotheslineDragSessionTrackerValidatesActiveSession() {
+        var tracker = ClotheslineDropPolicy.SessionTracker()
+        let first = UUID()
+        let second = UUID()
+
+        expectFalse(tracker.isActive, "初始不应有活跃拖放会话")
+        expectFalse(tracker.matches(first))
+
+        // 发起拖拽后，即使源视图（如收藏夹气泡）已离窗，只要未 reset，原会话仍有效。
+        tracker.begin(first)
+        expectTrue(tracker.isActive)
+        expectTrue(tracker.matches(first))
+        expectFalse(tracker.matches(second))
+
+        // 新拖拽会取代旧会话，旧会话迟到的结束回调必须被忽略。
+        tracker.begin(second)
+        expectFalse(tracker.matches(first), "旧会话不应命中已被新会话取代的状态")
+        expectTrue(tracker.matches(second))
+
+        // 面板隐藏或形态切换调用 reset 后，当前会话失效。
+        tracker.reset()
+        expectFalse(tracker.isActive)
+        expectFalse(tracker.matches(second), "复位后迟到的结束回调必须被忽略")
     }
 
     private static func clotheslineRodAnchorsAlignWithCells() {

@@ -4,9 +4,8 @@ import SwiftUI
 
 /// 网格里拖出记录时交给面板处理的回调。晾衣架支持拖出，标准卡片栏不传。
 struct FolderTileDragHandlers {
-    var began: (HistoryPanelItem) -> Void
-    var ended: (HistoryPanelItem, NSPoint, NSDragOperation) -> Void
-    var endReason: (ClotheslineDropPolicy.EndReason) -> Void
+    var began: (HistoryPanelItem, UUID) -> Void
+    var ended: (HistoryPanelItem, UUID, NSPoint, NSDragOperation, ClotheslineDropPolicy.EndReason) -> Void
     var failed: () -> Void
 }
 
@@ -166,9 +165,10 @@ struct FolderGridPopover: View {
                     clickID: record.id,
                     onSelect: { _ in grid.selectedRecordID = record.id },
                     onDoubleTap: { grid.paste(record) },
-                    onDragBegan: { drag?.began(item) },
-                    onDragEnded: { point, operation in drag?.ended(item, point, operation) },
-                    onDragEndReason: { reason in drag?.endReason(reason) },
+                    onDragBegan: { sessionID in drag?.began(item, sessionID) },
+                    onDragEnded: { sessionID, point, operation, reason in
+                        drag?.ended(item, sessionID, point, operation, reason)
+                    },
                     contextMenuItems: {
                         HistoryMenuActionTarget().menuItems(grid.menuEntries(group.id, record))
                     },

@@ -139,6 +139,8 @@ final class FloatingPanelController: NSObject {
     /// - Parameter scrollsHorizontallyWithWheel: 内容是横向卡片列表时传 true，
     ///   鼠标滚轮在列表上直接横向滚动，不必按住 ⇧。
     func setContent<Content: View>(_ content: Content, scrollsHorizontallyWithWheel: Bool = false) {
+        // 从晾衣架切回标准形态时也要终止进行中的拖拽，让旧会话的迟到回调失效。
+        resetDragState()
         scrollWheelForwarder = nil
         removeScrollWheelMonitor()
         // 标准形态不透明，窗口始终接收鼠标事件。
@@ -240,7 +242,12 @@ final class FloatingPanelController: NSObject {
     /// 拖拽期间让窗口不参与鼠标命中测试，下层 App 才能正常接收 drop。
     func setMouseEventsEnabled(_ enabled: Bool) {
         isMouseEventSuspended = !enabled
-        applyMouseEventState()
+        if enabled, clickThroughHosting != nil, panel.isVisible {
+            // 拖拽期间收不到 mouseMoved，恢复后按当前光标位置立刻同步命中状态。
+            refreshMouseEventState(force: true)
+        } else {
+            applyMouseEventState()
+        }
     }
 
     /// 拖拽期间需要复原的界面状态。

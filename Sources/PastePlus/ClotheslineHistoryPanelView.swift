@@ -36,8 +36,6 @@ struct ClotheslineHistoryPanelView: View {
     @State private var collapseTask: Task<Void, Never>?
     /// 拖拽状态。提到可观察对象，面板隐藏时才能被外部强制复位。
     @StateObject private var dragState = ClotheslineDragState()
-    /// 本次拖放结束的原因。用户按 Esc 取消时不应粘贴。
-    @State private var dragEndReason: ClotheslineDropPolicy.EndReason = .rejectedByTarget
     /// 已经播放完入场动画的那一次面板展示。
     @State private var introEndedPresentation = -1
     @State private var introTask: Task<Void, Never>?
@@ -154,7 +152,7 @@ struct ClotheslineHistoryPanelView: View {
             scheduleIntroEnd()
         }
         .onChange(of: appState.historyPresentationID) {
-            model.resetForPresentation()
+            model.resumeForPresentation()
             setToolbarExpanded(false, animated: false)
             scheduleIntroEnd()
         }
@@ -198,9 +196,13 @@ struct ClotheslineHistoryPanelView: View {
         .onChange(of: appState.qrCodes) { model.sourceDataChanged() }
         .onChange(of: appState.historyRevision) { model.reloadFolderMembers() }
         .onChange(of: model.openFolderID) { updateAutoHideSuspension() }
+        .onChange(of: dragState.isDragging) { updateAutoHideSuspension() }
         .onChange(of: isPanelVisible) {
-            // 面板收起时网格气泡跟着关掉，不留在屏幕上。
-            if !isPanelVisible { model.closeFolder() }
+            // 面板收起时网格气泡跟着关掉，不留在屏幕上；同时在离屏后补齐粘贴冻结的顺序。
+            if !isPanelVisible {
+                model.closeFolder()
+                model.unfreezeAfterDismissIfNeeded()
+            }
         }
         .onChange(of: appState.groups) {
             model.rebuildDisplayedRecords()
@@ -219,11 +221,15 @@ struct ClotheslineHistoryPanelView: View {
         }
     }
 
-    /// 转换浮层、删除确认、收藏夹网格打开期间不自动收起面板：
-    /// 网格气泡是单独的窗口，它拿到焦点时面板会失去焦点。
+    /// 转换浮层、删除确认、收藏夹网格或拖放进行期间不自动收起面板：
+    /// 网格气泡是单独的窗口，它拿到焦点时面板会失去焦点；
+    /// 拖放途中气泡若先自动关闭，也不能提前恢复自动隐藏。
     private func updateAutoHideSuspension() {
         onAutoHideSuspensionChange(
-            model.inspectorMode != nil || model.deleteConfirmation != nil || model.openFolderID != nil
+            model.inspectorMode != nil
+                || model.deleteConfirmation != nil
+                || model.openFolderID != nil
+                || dragState.isDragging
         )
     }
 
@@ -232,6 +238,7 @@ struct ClotheslineHistoryPanelView: View {
         guard dragState.isDragging else { return }
         dragState.end()
         onDragWindowStateChange?(false)
+        updateAutoHideSuspension()
     }
 
     // MARK: - Intro
@@ -284,7 +291,6 @@ struct ClotheslineHistoryPanelView: View {
             liftedRotation: dragState.liftedRotation,
             playsIntro: isIntroPlaying,
             resultsRevision: model.resultsRevision,
-            presentationID: appState.historyPresentationID,
             emptySymbol: empty.symbol,
             emptyTitle: empty.title,
             emptyDetail: empty.detail,
@@ -313,12 +319,17 @@ struct ClotheslineHistoryPanelView: View {
                     appState: appState,
                     summary: summary,
                     drag: FolderTileDragHandlers(
-                        began: { item in beginLift(item) },
-                        ended: { item, point, operation in
-                            endLift(item, at: point, operation: operation, reason: dragEndReason)
-                            model.closeFolder()
+                        began: { item, sessionID in beginLift(item, sessionID: sessionID) },
+                        ended: { item, sessionID, point, operation, reason in
+                            endLift(
+                                item,
+                                sessionID: sessionID,
+                                at: point,
+                                operation: operation,
+                                reason: reason,
+                                closesFolder: true
+                            )
                         },
-                        endReason: { reason in dragEndReason = reason },
                         failed: {
                             appState.showClipboardFeedback(L("无法拖放：原始数据不可用，或文件已被移动或删除。请重新复制后再试。", "Cannot drag: original data is unavailable, or the file was moved or deleted. Copy again and retry."))
                         }
@@ -327,17 +338,14 @@ struct ClotheslineHistoryPanelView: View {
             },
             closeFolder: { model.closeFolder() },
             folderArrowEdge: appState.settings.historyPanelPlacement.edge == .top ? .bottom : .top,
-            dragBegan: { item in
-                beginLift(item)
+            dragBegan: { item, sessionID in
+                beginLift(item, sessionID: sessionID)
             },
-            dragEnded: { item, point, operation in
-                endLift(item, at: point, operation: operation, reason: dragEndReason)
+            dragEnded: { item, sessionID, point, operation, reason in
+                endLift(item, sessionID: sessionID, at: point, operation: operation, reason: reason)
             },
             dragFailed: {
                 appState.showClipboardFeedback(L("无法拖放：原始数据不可用，或文件已被移动或删除。请重新复制后再试。", "Cannot drag: original data is unavailable, or the file was moved or deleted. Copy again and retry."))
-            },
-            dragEndReason: { reason in
-                dragEndReason = reason
             },
             contextMenuItems: { item in
                 contextMenuItems(for: item)
@@ -444,9 +452,7 @@ struct ClotheslineHistoryPanelView: View {
     private var standardToolbarContent: some View {
         if isToolbarExpanded {
             PanelToolbarIconButton(systemName: "arrow.clockwise", helpText: L("回到最新记录", "Back to Latest")) {
-                model.clearSearch(immediate: true)
-                model.selectedFilter = .all
-                model.selectFirstRecord()
+                model.returnToLatest()
             }
             .transition(.opacity)
         }
@@ -465,6 +471,9 @@ struct ClotheslineHistoryPanelView: View {
                 .transition(.opacity)
         } else {
             HStack(spacing: 5) {
+                if model.selectedFilter != .all {
+                    activeFilterChip(model.selectedFilter)
+                }
                 if PanelDesign.isSakuraClothesline {
                     SakuraBlossomMark(
                         size: 11,
@@ -489,6 +498,22 @@ struct ClotheslineHistoryPanelView: View {
             }
             .transition(.opacity)
         }
+    }
+
+    /// 工具条收起时，若当前停留在非「全部」分类，显示轻量标签提醒正在复用上次筛选。
+    private func activeFilterChip(_ filter: HistoryFilter) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(filter.tint)
+                .frame(width: 6, height: 6)
+            Text(filter.title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(filter.tint)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(filter.tint.opacity(PanelDesign.isDark ? 0.2 : 0.12), in: Capsule())
     }
 
     /// 悬停时出现在搜索框右侧的筛选与操作。
@@ -783,10 +808,10 @@ struct ClotheslineHistoryPanelView: View {
     // MARK: - Drag & drop
 
     /// 拖拽开始：挂起面板自动隐藏，面板淡出并让出鼠标命中，被拎起的卡片轻微旋转。
-    private func beginLift(_ item: HistoryPanelItem) {
-        dragState.begin(itemID: item.id, origin: NSEvent.mouseLocation)
+    private func beginLift(_ item: HistoryPanelItem, sessionID: UUID) {
+        dragState.begin(sessionID: sessionID, itemID: item.id, origin: NSEvent.mouseLocation)
         // 拖拽期间不能因为失焦或外部点击而自动隐藏。
-        onAutoHideSuspensionChange(true)
+        updateAutoHideSuspension()
         // 面板浮在目标 App 之上会让出鼠标命中，否则下层 App 收不到 drop。
         onDragWindowStateChange?(true)
         // 结束回调不一定送达，面板隐藏时由外部强制复原。
@@ -798,21 +823,25 @@ struct ClotheslineHistoryPanelView: View {
     /// 拖拽结束：按系统给出的结果决定是原生插入、合成 ⌘V 降级，还是取消。
     private func endLift(
         _ item: HistoryPanelItem,
+        sessionID: UUID,
         at point: NSPoint,
         operation: NSDragOperation,
-        reason: ClotheslineDropPolicy.EndReason
+        reason: ClotheslineDropPolicy.EndReason,
+        closesFolder: Bool = false
     ) {
+        // 面板隐藏、形态切换或新拖拽已提前复位状态时，忽略旧会话迟到的结束回调。
+        guard dragState.isActive(sessionID: sessionID) else { return }
         let origin = dragState.dragOrigin
-        guard let record = item.pasteRecord else {
-            dragState.end()
-            onDragWindowStateChange?(false)
-            updateAutoHideSuspension()
-            return
-        }
         defer {
             dragState.end()
+            if closesFolder {
+                model.closeFolder()
+            }
             onDragWindowStateChange?(false)
             updateAutoHideSuspension()
+        }
+        guard let record = item.pasteRecord else {
+            return
         }
 
         // 目标已原生接收载荷，不需要再粘贴；否则按结束原因与位移决定后续。

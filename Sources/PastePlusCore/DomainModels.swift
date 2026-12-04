@@ -923,6 +923,33 @@ public enum ClotheslineDropPolicy {
         case rejectedByTarget
     }
 
+    /// 跟踪当前有效拖放会话的标识。
+    ///
+    /// 源视图可能因收藏夹气泡关闭或列表回收而提前离开窗口，但只要面板本身未隐藏、
+    /// 未切换形态、也未开始新的拖放，原会话的结束回调仍必须被接收以复原界面；
+    /// 反之，面板已复位或开启新会话后，旧会话迟到的回调必须被忽略。
+    public struct SessionTracker: Equatable, Sendable {
+        public private(set) var activeSessionID: UUID?
+
+        public init() {}
+
+        public var isActive: Bool {
+            activeSessionID != nil
+        }
+
+        public mutating func begin(_ sessionID: UUID) {
+            activeSessionID = sessionID
+        }
+
+        public func matches(_ sessionID: UUID) -> Bool {
+            activeSessionID == sessionID
+        }
+
+        public mutating func reset() {
+            activeSessionID = nil
+        }
+    }
+
     /// 根据系统给出的拖放结果、结束原因与落点位移，决定这次拖放该如何落地。
     ///
     /// - Parameters:
