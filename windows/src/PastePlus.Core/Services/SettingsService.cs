@@ -28,7 +28,7 @@ public sealed class SettingsService
         lock (_gate)
         {
             var current = _current;
-            next = change(current);
+            next = change(current).NormalizeHistoryTabs();
             if (next == current) return CleanupResult.None;
 
             result = _store.SaveSettings(next);

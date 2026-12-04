@@ -8,6 +8,7 @@ using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
 using PastePlus.Core.Platform;
 using PastePlus.Core.Presentation;
+using PastePlus.Core.Settings;
 using PastePlus.Native.Windowing;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
@@ -190,6 +191,7 @@ public sealed partial class HistoryWindow
         AutomationProperties.SetName(_folderToolbarButton, L("收藏到收藏夹", "Add to Folder"));
         _multiSelectToolbarButton = IconButton(_palette, Icons.MultiSelect, L("多选（Ctrl 或 Shift 点击卡片也可以）", "Multi-Select (or Ctrl/Shift-click cards)"), EnterMultiSelect);
         AutomationProperties.SetName(_multiSelectToolbarButton, L("多选", "Multi-Select"));
+        _deleteToolbarButton = IconButton(_palette, Icons.Delete, L("删除当前分类的记录", "Delete Items in Current Filter"), ShowDeleteConfirmation);
         _standardHeader = new Grid { ColumnSpacing = 12 };
         var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
         foreach (var element in new FrameworkElement[]
@@ -201,7 +203,7 @@ public sealed partial class HistoryWindow
             countChip,
             _folderToolbarButton,
             _multiSelectToolbarButton,
-            IconButton(_palette, Icons.Delete, L("删除当前分类的记录", "Delete Items in Current Filter"), ShowDeleteConfirmation),
+            _deleteToolbarButton,
             IconButton(_palette, Icons.Settings, L("打开设置", "Open Settings"), OpenSettings),
             IconButton(_palette, Icons.Close, L("关闭复制面板（Esc）", "Close History Panel (Esc)"), Hide),
         })
@@ -288,13 +290,13 @@ public sealed partial class HistoryWindow
     {
         if (!_clothesline || _collapsedFilterHost is null) return;
         _collapsedFilterHost.Children.Clear();
-        if (_filterIndex <= 0 || _filterIndex >= Filters.Length)
+        if (_selectedTab == _settings.Current.HistoryTabs.DefaultTab)
         {
             _collapsedFilterHost.Visibility = Visibility.Collapsed;
             UpdateHitRegion();
             return;
         }
-        var tint = FilterTint(_filterIndex);
+        var tint = TabTint(_selectedTab);
         var dot = new Ellipse
         {
             Width = 6,
@@ -302,7 +304,7 @@ public sealed partial class HistoryWindow
             Fill = Palette.Brush(tint),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var text = Label(Filters[_filterIndex].Title, 10.5, tint, FontWeights.SemiBold);
+        var text = Label(_selectedTab.Title(), 10.5, tint, FontWeights.SemiBold);
         text.VerticalAlignment = VerticalAlignment.Center;
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         content.Children.Add(dot);

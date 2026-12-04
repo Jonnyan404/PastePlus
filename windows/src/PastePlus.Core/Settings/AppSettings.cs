@@ -119,5 +119,21 @@ public sealed record AppSettings
     public Localization.AppLanguage Language { get; init; } = Localization.AppLanguage.System;
     public HistoryPanelStyle HistoryPanelStyle { get; init; } = HistoryPanelStyle.Cards;
     public HistoryPanelPlacement HistoryPanelPlacement { get; init; } = HistoryPanelPlacement.Bottom;
+    public HistoryTabSettings HistoryTabs { get; init; } = HistoryTabSettings.Default;
+    public bool OpenTodoInHistoryPanel { get; init; }
+    public HistoryTab? LastHistoryTab { get; init; }
     public IReadOnlyList<QuickActionBinding> QuickActions { get; init; } = Array.Empty<QuickActionBinding>();
+
+    public AppSettings NormalizeHistoryTabs()
+    {
+        var normalized = (HistoryTabs ?? HistoryTabSettings.Default).Normalize();
+        var openTodo = normalized.ContainsTodos && OpenTodoInHistoryPanel;
+        if (ReferenceEquals(normalized, HistoryTabs) && openTodo == OpenTodoInHistoryPanel)
+            return this;
+        return this with
+        {
+            HistoryTabs = normalized,
+            OpenTodoInHistoryPanel = openTodo,
+        };
+    }
 }
