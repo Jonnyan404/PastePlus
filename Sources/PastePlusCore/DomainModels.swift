@@ -346,6 +346,8 @@ public struct AppSettings: Equatable, Sendable {
     public var themeSurfaceSolidity: [AppTheme: Double] = [:]
     /// 历史面板自定义背景图配置（晾衣架取景窗 / 标准卡片栏底图）。
     public var panelBackdrop: PanelBackdropSettings = .default
+    /// 操作音效反馈配置（默认关闭）。
+    public var soundFeedback: SoundFeedbackSettings = .default
 
     /// 当前主题的表面不透明度（0 = 主题原样，1 = 完全不透明）。
     public var surfaceSolidity: Double {
@@ -398,6 +400,7 @@ public struct AppSettings: Equatable, Sendable {
         historyPanelPlacement: HistoryPanelPlacement = .bottom,
         todoPanelPlacement: TodoPanelPlacement = .right,
         panelBackdrop: PanelBackdropSettings = .default,
+        soundFeedback: SoundFeedbackSettings = .default,
         appearance: AppAppearance? = nil
     ) {
         self.historyLimits = historyLimits ?? ClipboardHistoryLimits(
@@ -439,6 +442,7 @@ public struct AppSettings: Equatable, Sendable {
         self.historyPanelPlacement = historyPanelPlacement
         self.todoPanelPlacement = todoPanelPlacement
         self.panelBackdrop = panelBackdrop.clamped()
+        self.soundFeedback = soundFeedback.clamped()
     }
 }
 
@@ -454,6 +458,8 @@ public struct AppSettingsChange: Equatable, Sendable {
     public var languageChanged = false
     /// 历史面板自定义背景图配置变化时需要同步背景缓存。
     public var panelBackdropChanged = false
+    /// 操作音效配置变化时需要同步到 SoundFeedbackManager。
+    public var soundFeedbackChanged = false
     public var appearanceChanged: Bool {
         get { themeChanged }
         set { themeChanged = newValue }
@@ -510,6 +516,7 @@ public struct AppSettingsChange: Equatable, Sendable {
             || previous.todoPanelPlacement != next.todoPanelPlacement
         languageChanged = previous.language != next.language
         panelBackdropChanged = previous.panelBackdrop != next.panelBackdrop
+        soundFeedbackChanged = previous.soundFeedback != next.soundFeedback
     }
 }
 

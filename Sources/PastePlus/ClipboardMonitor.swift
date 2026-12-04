@@ -24,6 +24,7 @@ final class ClipboardCoordinator {
         let payload: ClipboardPayload
         let sourceApplicationName: String?
         let sourceApplicationBundleIdentifier: String?
+        let playsSound: Bool
     }
     private var pendingIngestion: PendingIngestion?
     private var lastChangeCount = NSPasteboard.general.changeCount
@@ -156,7 +157,8 @@ final class ClipboardCoordinator {
             enqueueClipboardPayload(
                 payload,
                 sourceApplicationName: "PastePlus",
-                sourceApplicationBundleIdentifier: Bundle.main.bundleIdentifier
+                sourceApplicationBundleIdentifier: Bundle.main.bundleIdentifier,
+                playsSound: false
             )
         case .observeNormally:
             break
@@ -194,7 +196,8 @@ final class ClipboardCoordinator {
             enqueueClipboardPayload(
                 .files(paths),
                 sourceApplicationName: sourceName,
-                sourceApplicationBundleIdentifier: sourceBundleIdentifier
+                sourceApplicationBundleIdentifier: sourceBundleIdentifier,
+                playsSound: true
             )
             return
         }
@@ -241,7 +244,8 @@ final class ClipboardCoordinator {
             enqueueClipboardPayload(
                 .image(data: data, fileExtension: fileExtension, pasteboardData: pasteboardData),
                 sourceApplicationName: sourceName,
-                sourceApplicationBundleIdentifier: sourceBundleIdentifier
+                sourceApplicationBundleIdentifier: sourceBundleIdentifier,
+                playsSound: true
             )
             return
         }
@@ -289,7 +293,8 @@ final class ClipboardCoordinator {
             enqueueClipboardPayload(
                 .image(data: preview, fileExtension: "png", pasteboardData: pasteboardData),
                 sourceApplicationName: sourceName,
-                sourceApplicationBundleIdentifier: sourceBundleIdentifier
+                sourceApplicationBundleIdentifier: sourceBundleIdentifier,
+                playsSound: true
             )
             return
         }
@@ -310,19 +315,22 @@ final class ClipboardCoordinator {
         enqueueClipboardPayload(
             .text(string),
             sourceApplicationName: sourceName,
-            sourceApplicationBundleIdentifier: sourceBundleIdentifier
+            sourceApplicationBundleIdentifier: sourceBundleIdentifier,
+            playsSound: true
         )
     }
 
     private func enqueueClipboardPayload(
         _ payload: ClipboardPayload,
         sourceApplicationName: String?,
-        sourceApplicationBundleIdentifier: String?
+        sourceApplicationBundleIdentifier: String?,
+        playsSound: Bool
     ) {
         let pending = PendingIngestion(
             payload: payload,
             sourceApplicationName: sourceApplicationName,
-            sourceApplicationBundleIdentifier: sourceApplicationBundleIdentifier
+            sourceApplicationBundleIdentifier: sourceApplicationBundleIdentifier,
+            playsSound: playsSound
         )
         if ingestionTask != nil {
             // Coalesce to the newest clipboard value.  This bounds retained payload data to
@@ -345,11 +353,14 @@ final class ClipboardCoordinator {
             var next: PendingIngestion? = first
             while let item = next, !Task.isCancelled {
                 guard let self, let appState = self.appState else { return }
-                _ = await appState.insertClipboardPayload(
+                let inserted = await appState.insertClipboardPayload(
                     item.payload,
                     sourceApplicationName: item.sourceApplicationName,
                     sourceApplicationBundleIdentifier: item.sourceApplicationBundleIdentifier
                 )
+                if item.playsSound, inserted != nil {
+                    SoundFeedbackManager.shared.play(.clipboardCopy)
+                }
                 next = self.pendingIngestion
                 self.pendingIngestion = nil
             }

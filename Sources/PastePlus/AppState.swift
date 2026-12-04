@@ -144,6 +144,7 @@ final class AppState: ObservableObject {
         )
         PanelThemeController.shared.apply(settings.theme, surfaceSolidity: settings.themeSurfaceSolidity)
         PanelBackdropImageStore.shared.updateSettings(settings.panelBackdrop)
+        SoundFeedbackManager.shared.updateSettings(settings.soundFeedback)
         reconcileScreenshotSnapshots()
         // SQLite pages do not contain every referenced image; orphan cleanup is therefore only
         // safe for the JSON fallback, where the complete record set is loaded.
@@ -650,6 +651,7 @@ final class AppState: ObservableObject {
             return
         }
         next.historyLimits = validatedLimits
+        next.soundFeedback = next.soundFeedback.clamped()
         // Apply theme and language before publishing so SwiftUI bodies read the new state.
         if previous.theme != next.theme || previous.themeSurfaceSolidity != next.themeSurfaceSolidity {
             PanelThemeController.shared.apply(next.theme, surfaceSolidity: next.themeSurfaceSolidity)
@@ -660,6 +662,9 @@ final class AppState: ObservableObject {
         }
         if previous.panelBackdrop != next.panelBackdrop {
             PanelBackdropImageStore.shared.updateSettings(next.panelBackdrop)
+        }
+        if previous.soundFeedback != next.soundFeedback {
+            SoundFeedbackManager.shared.updateSettings(next.soundFeedback)
         }
         settings = next
         scheduleSettingsSave()

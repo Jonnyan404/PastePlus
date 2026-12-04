@@ -949,6 +949,7 @@ final class PinnedScreenshotWindow: NSPanel {
                         }
                     }.value
                     self?.showHUD(L("已保存", "Saved"))
+                    SoundFeedbackManager.shared.play(.screenshotComplete)
                 } catch {
                     self?.showHUD(L("保存失败", "Save failed"))
                 }

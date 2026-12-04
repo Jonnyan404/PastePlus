@@ -106,7 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.hotKeyManager?.update(assignments) ?? false
             }
         }
-        appState.onSettingsChanged = { [weak self] change, _ in
+        SoundFeedbackManager.shared.updateSettings(appState.settings.soundFeedback)
+        appState.onSettingsChanged = { [weak self] change, settings in
             if change.autoHideChanged {
                 self?.applyAutoHideSetting()
             }
@@ -122,6 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if change.panelPlacementChanged {
                 self?.applyPanelPlacementSettings()
+            }
+            if change.soundFeedbackChanged {
+                SoundFeedbackManager.shared.updateSettings(settings.soundFeedback)
             }
         }
         #if PASTEPLUS_DEBUG_TOOLS
@@ -722,7 +726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             switch result {
             case .pasted:
-                break
+                SoundFeedbackManager.shared.play(.clipboardPaste)
             case .copiedNeedsPermission(let prompted):
                 self.appState.permissionMessage = prompted
                     ? L(

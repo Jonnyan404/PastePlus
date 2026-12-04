@@ -195,6 +195,8 @@ struct PastePlusCoreBehaviorTests {
         persistenceLoadStateDiagnosticUsesCaseNamesOnly()
         try appLanguageResolutionAndPersistence()
         localizedCoreStringsFollowResolvedLanguage()
+        try soundFeedbackSettingsDefaultsCodableAndPersistence()
+        soundFeedbackFallbackResolutionCooldownAndChangeDetection()
         #if PASTEPLUS_DEBUG_TOOLS
         launchOptionsParsingAndSafetyGuards()
         debugDataDirectoryPolicyProtectsProductionData()
@@ -7977,5 +7979,145 @@ extension PastePlusCoreBehaviorTests {
         guard CGImageDestinationFinalize(destination) else {
             fatalError("Failed to finalize test image at \(url.path)")
         }
+    }
+
+    private static func soundFeedbackSettingsDefaultsCodableAndPersistence() throws {
+        // Defaults and clamping
+        let defaults = SoundFeedbackSettings.default
+        expectFalse(defaults.isEnabled)
+        expectEqual(defaults.volume, 0.5)
+        expectEqual(defaults.choice(for: .clipboardCopy), .system(name: "Tink"))
+        expectEqual(defaults.choice(for: .clipboardPaste), .system(name: "Pop"))
+        expectEqual(defaults.choice(for: .screenshotComplete), .coreAudioSystem(fileName: "Screen Capture.aif"))
+        expectEqual(defaults.choice(for: .recordingStart), .coreAudioSystem(fileName: "begin_record.caf"))
+        expectEqual(defaults.choice(for: .recordingStop), .coreAudioSystem(fileName: "end_record.caf"))
+
+        var unclampedLow = defaults
+        unclampedLow.volume = -0.3
+        expectEqual(unclampedLow.clamped().volume, 0.0)
+
+        var unclampedHigh = defaults
+        unclampedHigh.volume = 1.8
+        expectEqual(unclampedHigh.clamped().volume, 1.0)
+
+        var unclampedNaN = defaults
+        unclampedNaN.volume = .nan
+        expectEqual(unclampedNaN.clamped().volume, 0.5)
+
+        // SoundChoice JSON round-trip & unknown kind fallback to .none
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let choices: [SoundChoice] = [
+            .none,
+            .system(name: "Pop"),
+            .coreAudioSystem(fileName: "Shutter.aif"),
+            .userSound(fileName: "custom.wav")
+        ]
+        for choice in choices {
+            let data = try encoder.encode(choice)
+            let decoded = try decoder.decode(SoundChoice.self, from: data)
+            expectEqual(decoded, choice)
+        }
+        let unknownKindJSON = Data(#"{"kind":"futureSynth","value":"laser"}"#.utf8)
+        expectEqual(try decoder.decode(SoundChoice.self, from: unknownKindJSON), .none)
+
+        // SoundFeedbackSettings encodes eventSounds as JSON object & backfills missing keys / ignores unknown keys
+        var custom = SoundFeedbackSettings(isEnabled: true, volume: 0.75)
+        custom.setChoice(.none, for: .clipboardCopy)
+        custom.setChoice(.userSound(fileName: "ding.caf"), for: .clipboardPaste)
+        custom.setChoice(.coreAudioSystem(fileName: "Shutter.aif"), for: .screenshotComplete)
+        let encodedSettings = try encoder.encode(custom)
+        let rawObject = try JSONSerialization.jsonObject(with: encodedSettings) as? [String: Any]
+        expectTrue(rawObject?["eventSounds"] is [String: Any])
+        let decodedCustom = try decoder.decode(SoundFeedbackSettings.self, from: encodedSettings)
+        expectEqual(decodedCustom, custom)
+
+        let partialJSON = Data("""
+        {
+            "isEnabled": true,
+            "volume": 2.5,
+            "eventSounds": {
+                "clipboardCopy": {"kind": "system", "value": "Glass"},
+                "unknownFutureEvent": {"kind": "system", "value": "Ping"}
+            }
+        }
+        """.utf8)
+        let decodedPartial = try decoder.decode(SoundFeedbackSettings.self, from: partialJSON)
+        expectTrue(decodedPartial.isEnabled)
+        expectEqual(decodedPartial.volume, 1.0)
+        expectEqual(decodedPartial.choice(for: .clipboardCopy), .system(name: "Glass"))
+        expectEqual(decodedPartial.choice(for: .clipboardPaste), .system(name: "Pop"))
+        expectEqual(decodedPartial.choice(for: .screenshotComplete), .coreAudioSystem(fileName: "Screen Capture.aif"))
+        expectEqual(decodedPartial.choice(for: .recordingStart), .coreAudioSystem(fileName: "begin_record.caf"))
+        expectEqual(decodedPartial.choice(for: .recordingStop), .coreAudioSystem(fileName: "end_record.caf"))
+
+        // PersistentSettings backward compatibility when `soundFeedback` is absent
+        let legacyData = try encoder.encode(PersistentSettings())
+        var legacyDict = try JSONSerialization.jsonObject(with: legacyData) as? [String: Any] ?? [:]
+        legacyDict.removeValue(forKey: "soundFeedback")
+        let strippedLegacyData = try JSONSerialization.data(withJSONObject: legacyDict)
+        let decodedLegacy = try decoder.decode(PersistentSettings.self, from: strippedLegacyData)
+        expectEqual(decodedLegacy.soundFeedback, .default)
+        expectEqual(decodedLegacy.domainSettings.soundFeedback, .default)
+
+        // PersistentSettings round-trip with customized soundFeedback
+        var appSettings = AppSettings()
+        appSettings.soundFeedback = custom
+        let persistedData = try encoder.encode(PersistentSettings(settings: appSettings))
+        let decodedPersisted = try decoder.decode(PersistentSettings.self, from: persistedData)
+        expectEqual(decodedPersisted.domainSettings.soundFeedback, custom)
+    }
+
+    private static func soundFeedbackFallbackResolutionCooldownAndChangeDetection() {
+        // CoreAudio whitelist fallback resolution
+        expectEqual(
+            SoundFeedbackResolution.fallbackChoice(for: .coreAudioSystem(fileName: "Screen Capture.aif"), event: .screenshotComplete),
+            .system(name: "Glass")
+        )
+        expectEqual(
+            SoundFeedbackResolution.fallbackChoice(for: .coreAudioSystem(fileName: "Shutter.aif"), event: .screenshotComplete),
+            .system(name: "Glass")
+        )
+        expectEqual(
+            SoundFeedbackResolution.fallbackChoice(for: .coreAudioSystem(fileName: "begin_record.caf"), event: .recordingStart),
+            .system(name: "Tink")
+        )
+        expectEqual(
+            SoundFeedbackResolution.fallbackChoice(for: .coreAudioSystem(fileName: "end_record.caf"), event: .recordingStop),
+            .system(name: "Morse")
+        )
+        expectEqual(SoundFeedbackResolution.fallbackChoice(for: .none, event: .clipboardCopy), nil)
+        expectEqual(SoundFeedbackResolution.fallbackChoice(for: .system(name: "Tink"), event: .clipboardCopy), nil)
+        expectEqual(SoundFeedbackResolution.fallbackChoice(for: .userSound(fileName: "a.wav"), event: .clipboardCopy), nil)
+
+        // Cooldown (250ms copy, 150ms others), cross-event non-blocking, and recording suppression
+        var tracker = SoundFeedbackCooldownTracker()
+        expectTrue(tracker.shouldPlay(event: .clipboardCopy, now: 10.0, isRecordingSuppressed: false))
+        expectFalse(tracker.shouldPlay(event: .clipboardCopy, now: 10.24, isRecordingSuppressed: false))
+        expectTrue(tracker.shouldPlay(event: .clipboardPaste, now: 10.05, isRecordingSuppressed: false))
+        expectFalse(tracker.shouldPlay(event: .clipboardPaste, now: 10.19, isRecordingSuppressed: false))
+        expectTrue(tracker.shouldPlay(event: .clipboardPaste, now: 10.21, isRecordingSuppressed: false))
+        expectTrue(tracker.shouldPlay(event: .clipboardCopy, now: 10.25, isRecordingSuppressed: false))
+
+        // Recording suppression mutes copy/paste/screenshot, allows recordingStart/recordingStop
+        expectFalse(tracker.shouldPlay(event: .clipboardCopy, now: 20.0, isRecordingSuppressed: true))
+        expectFalse(tracker.shouldPlay(event: .clipboardPaste, now: 20.0, isRecordingSuppressed: true))
+        expectFalse(tracker.shouldPlay(event: .screenshotComplete, now: 20.0, isRecordingSuppressed: true))
+        expectTrue(tracker.shouldPlay(event: .recordingStart, now: 20.0, isRecordingSuppressed: true))
+        expectTrue(tracker.shouldPlay(event: .recordingStop, now: 20.0, isRecordingSuppressed: true))
+        // Suppressed events must not have consumed their cooldown slot
+        expectTrue(tracker.shouldPlay(event: .screenshotComplete, now: 20.01, isRecordingSuppressed: false))
+
+        // AppSettingsChange.soundFeedbackChanged
+        let base = AppSettings()
+        expectFalse(AppSettingsChange(previous: base, next: base).soundFeedbackChanged)
+
+        var toggled = base
+        toggled.soundFeedback.isEnabled = true
+        expectTrue(AppSettingsChange(previous: base, next: toggled).soundFeedbackChanged)
+
+        var recolored = base
+        recolored.soundFeedback.setChoice(.system(name: "Hero"), for: .clipboardPaste)
+        expectTrue(AppSettingsChange(previous: base, next: recolored).soundFeedbackChanged)
     }
 }

@@ -174,6 +174,8 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
     public var themeSurfaceSolidity: [String: Double]
     /// 历史面板自定义背景图配置；旧版本缺失时默认关闭。
     public var panelBackdrop: PanelBackdropSettings
+    /// 操作音效反馈配置；旧版本缺失时默认关闭。
+    public var soundFeedback: SoundFeedbackSettings
     /// Retained for rollback compatibility with builds that predate named themes.
     public var appearance: AppAppearance
 
@@ -220,6 +222,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         case todoPanelPlacement
         case themeSurfaceSolidity
         case panelBackdrop
+        case soundFeedback
         case appearance
     }
 
@@ -272,6 +275,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             uniqueKeysWithValues: settings.themeSurfaceSolidity.map { ($0.key.rawValue, ThemeSurfaceOpacity.clamped($0.value)) }
         )
         panelBackdrop = settings.panelBackdrop.clamped()
+        soundFeedback = settings.soundFeedback.clamped()
         appearance = settings.theme.appearance
     }
 
@@ -359,6 +363,7 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             ?? .right
         themeSurfaceSolidity = (try? container.decodeIfPresent([String: Double].self, forKey: .themeSurfaceSolidity)) ?? [:]
         panelBackdrop = (try? container.decodeIfPresent(PanelBackdropSettings.self, forKey: .panelBackdrop))?.clamped() ?? .default
+        soundFeedback = (try? container.decodeIfPresent(SoundFeedbackSettings.self, forKey: .soundFeedback))?.clamped() ?? .default
         appearance = theme.appearance
     }
 
@@ -401,7 +406,8 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             historyPanelStyle: historyPanelStyle,
             historyPanelPlacement: historyPanelPlacement,
             todoPanelPlacement: todoPanelPlacement,
-            panelBackdrop: panelBackdrop
+            panelBackdrop: panelBackdrop,
+            soundFeedback: soundFeedback.clamped()
         ).withThemeSurfaceSolidity(themeSurfaceSolidity)
     }
 }

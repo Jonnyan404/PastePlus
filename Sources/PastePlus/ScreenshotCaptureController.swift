@@ -832,6 +832,7 @@ final class ScreenshotCaptureController: ObservableObject {
                 self.statusMessage = L("无法写入系统剪贴板。", "Could not write to system clipboard.")
                 return
             }
+            SoundFeedbackManager.shared.play(.screenshotComplete)
             self.persistSessionStyle()
             self.tearDownSession()
         }
@@ -953,6 +954,7 @@ final class ScreenshotCaptureController: ObservableObject {
                 self.statusMessage = L("贴图数量或内存预算已达上限，请先关闭旧贴图。", "Pin count or memory limit reached. Close an older pin first.")
                 return
             }
+            SoundFeedbackManager.shared.play(.screenshotComplete)
             self.tearDownSession()
         }
     }
@@ -1019,6 +1021,7 @@ final class ScreenshotCaptureController: ObservableObject {
                           !Task.isCancelled,
                           self.captureSessionID == sessionID else { return }
                     self.imageRenderTask = nil
+                    SoundFeedbackManager.shared.play(.screenshotComplete)
                     self.persistSessionStyle()
                     self.tearDownSession()
                 } catch is CancellationError {
@@ -2515,6 +2518,7 @@ final class ScreenshotCaptureController: ObservableObject {
             } ?? rawImage
             let truncated = result.truncated || triggeredByLimit
             self.applyLongImageResult(cgImage, truncated: truncated)
+            SoundFeedbackManager.shared.play(.screenshotComplete)
         }
     }
 
@@ -2838,6 +2842,17 @@ final class ScreenshotCaptureController: ObservableObject {
                 guard self.recordingSessionID == sessionID else {
                     throw CancellationError()
                 }
+                let playedStart = SoundFeedbackManager.shared.play(.recordingStart)
+                if playedStart {
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                    try Task.checkCancellation()
+                    guard self.recordingSessionID == sessionID else {
+                        throw CancellationError()
+                    }
+                }
+                SoundFeedbackManager.shared.setRecordingSuppressed(true)
+                defer { SoundFeedbackManager.shared.setRecordingSuppressed(false) }
+
                 self.phase = .recording
                 self.recordElapsed = 0
                 self.recordRemaining = settings.durationSeconds
@@ -2863,6 +2878,8 @@ final class ScreenshotCaptureController: ObservableObject {
                     self.discardRecordingResult(result)
                     return
                 }
+                SoundFeedbackManager.shared.setRecordingSuppressed(false)
+                SoundFeedbackManager.shared.play(.recordingStop)
                 if settings.showKeyHUD, !self.recordOverlay.keyCaptureAvailable {
                     self.keyHUDUnavailableHint = true
                 }
@@ -2907,6 +2924,7 @@ final class ScreenshotCaptureController: ObservableObject {
     }
 
     func cancelRecording(discard: Bool) {
+        SoundFeedbackManager.shared.setRecordingSuppressed(false)
         recordingSessionID = UUID()
         recordExportTask?.cancel()
         recordExportTask = nil
@@ -5261,6 +5279,7 @@ final class ScreenshotCaptureController: ObservableObject {
     }
 
     private func tearDownSession() {
+        SoundFeedbackManager.shared.setRecordingSuppressed(false)
         captureSessionID = UUID()
         let savePanel = activeSavePanel
         activeSavePanel = nil

@@ -53,6 +53,9 @@ struct SettingsPanelView: View {
     @State private var diagnosticsSucceeded = false
     @State private var isApplyingHotKeyAssignment = false
     @State private var microphoneDenied = false
+    @State private var soundCatalog: SoundFeedbackCatalog = .empty
+    @State private var soundVolumeDraft: Double = SoundFeedbackSettings.defaultVolume
+    @State private var isEditingSoundVolume = false
 
     var body: some View {
         let _ = theme.revision
@@ -86,11 +89,19 @@ struct SettingsPanelView: View {
             previousScreenshotRegionHotKey = appState.settings.previousScreenshotRegionHotKey
             nextScreenshotRegionHotKey = appState.settings.nextScreenshotRegionHotKey
             historyDraft = appState.settings.historyLimits
+            soundCatalog = SoundFeedbackManager.shared.loadCatalog()
+            soundVolumeDraft = appState.settings.soundFeedback.volume
             appState.refreshLaunchAtLoginStatus()
             refreshAccessibilityStatus()
             refreshScreenCaptureStatus()
         }
         .onChange(of: selectedSection) {
+            if selectedSection == .general {
+                soundCatalog = SoundFeedbackManager.shared.loadCatalog()
+                if !isEditingSoundVolume {
+                    soundVolumeDraft = appState.settings.soundFeedback.volume
+                }
+            }
             if selectedSection == .permissions || selectedSection == .diagnostics {
                 refreshAccessibilityStatus()
                 refreshScreenCaptureStatus()
@@ -100,6 +111,11 @@ struct SettingsPanelView: View {
                     .permission,
                     "status ax=\(accessibilityGranted) screen=\(screenCaptureGranted)"
                 )
+            }
+        }
+        .onChange(of: appState.settings.soundFeedback.volume) { _, newValue in
+            if !isEditingSoundVolume {
+                soundVolumeDraft = newValue
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -387,6 +403,8 @@ struct SettingsPanelView: View {
                 }
             }
 
+            soundFeedbackSettingsGroup
+
             SettingsGroup(title: L("文件保存", "File Saving")) {
                 SettingsRow(
                     title: L("图片与下载位置", "Images & Downloads"),
@@ -547,6 +565,175 @@ struct SettingsPanelView: View {
         }
         guard appState.launchAtLoginStatus == .requiresApproval else { return nil }
         return appState.launchAtLoginStatus.settingsDetail
+    }
+
+    private var soundFeedbackSettingsGroup: some View {
+        let soundSettings = appState.settings.soundFeedback
+        return SettingsGroup(
+            title: L("操作音效", "Sound Feedback"),
+            help: L(
+                "默认关闭，仅在关键结果完成时播放轻柔系统提示音；录屏期间自动静音。",
+                "Off by default. Plays subtle system sounds only when key actions finish; muted during screen recording."
+            )
+        ) {
+            SettingsRow(title: L("启用操作音效", "Enable Sound Feedback")) {
+                SettingsToggle(isOn: soundFeedbackEnabledBinding)
+            }
+
+            SettingsDivider()
+
+            SettingsRow(title: L("音量", "Volume")) {
+                HStack(spacing: 8) {
+                    Slider(
+                        value: $soundVolumeDraft,
+                        in: 0...1,
+                        onEditingChanged: { editing in
+                            isEditingSoundVolume = editing
+                            if !editing {
+                                let committed = soundVolumeDraft
+                                appState.updateSettings {
+                                    $0.soundFeedback.volume = committed
+                                }
+                            }
+                        }
+                    )
+                    .frame(width: 170)
+                    .accessibilityLabel(L("音量", "Volume"))
+                    .accessibilityValue("\(Int((soundVolumeDraft * 100).rounded()))%")
+
+                    Text("\(Int((soundVolumeDraft * 100).rounded()))%")
+                        .font(PanelDesign.captionFont.monospacedDigit())
+                        .foregroundStyle(PanelDesign.textMuted)
+                        .frame(width: 36, alignment: .trailing)
+                }
+            }
+
+            ForEach(SoundFeedbackEvent.allCases) { event in
+                let currentChoice = soundSettings.choice(for: event)
+                SettingsDivider()
+                SettingsRow(title: event.title) {
+                    HStack(spacing: 8) {
+                        Picker("", selection: soundChoiceBinding(for: event)) {
+                            Text(L("无（静音）", "None (Silent)"))
+                                .tag(SoundChoice.none)
+
+                            if !soundCatalog.contains(currentChoice) {
+                                Divider()
+                                Text(fallbackSoundChoiceTitle(currentChoice))
+                                    .tag(currentChoice)
+                            }
+
+                            if !soundCatalog.coreAudioSounds.isEmpty || !soundCatalog.systemSounds.isEmpty {
+                                Section(L("系统内置", "Built-in System")) {
+                                    ForEach(soundCatalog.coreAudioSounds, id: \.fileName) { entry in
+                                        Text(entry.displayName)
+                                            .tag(entry.choice)
+                                    }
+                                    ForEach(soundCatalog.systemSounds, id: \.self) { name in
+                                        Text(name)
+                                            .tag(SoundChoice.system(name: name))
+                                    }
+                                }
+                            }
+
+                            if !soundCatalog.userSounds.isEmpty {
+                                Section(L("用户音效", "User Sounds")) {
+                                    ForEach(soundCatalog.userSounds, id: \.self) { fileName in
+                                        Text(userSoundDisplayName(fileName))
+                                            .tag(SoundChoice.userSound(fileName: fileName))
+                                    }
+                                }
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 190)
+
+                        Button {
+                            SoundFeedbackManager.shared.audition(
+                                currentChoice,
+                                volume: soundVolumeDraft,
+                                fallbackEvent: event
+                            )
+                        } label: {
+                            Image(appSymbol: "speaker.wave.2", pointSize: 12)
+                        }
+                        .buttonStyle(IconOnlyButtonStyle())
+                        .disabled(currentChoice == .none)
+                        .help(L("试听当前音效", "Preview Sound"))
+                        .accessibilityLabel(L("试听 \(event.title)", "Preview \(event.title)"))
+                    }
+                }
+            }
+
+            SettingsDivider()
+
+            HStack(alignment: .center, spacing: 12) {
+                Text(
+                    L(
+                        "将 .aiff / .wav / .caf / .m4a / .mp3 放入 ~/Library/Sounds/，重开设置即可选用。",
+                        "Place .aiff, .wav, .caf, .m4a, or .mp3 files in ~/Library/Sounds/ and reopen Settings to use them."
+                    )
+                )
+                .font(PanelDesign.captionFont)
+                .foregroundStyle(PanelDesign.textMuted)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                Button(L("恢复默认音色", "Reset Defaults")) {
+                    soundVolumeDraft = SoundFeedbackSettings.defaultVolume
+                    appState.updateSettings {
+                        $0.soundFeedback.volume = SoundFeedbackSettings.defaultVolume
+                        $0.soundFeedback.eventSounds = SoundFeedbackSettings.defaultEventSounds()
+                    }
+                }
+                .buttonStyle(CapsuleActionButtonStyle())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+    }
+
+    private var soundFeedbackEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { appState.settings.soundFeedback.isEnabled },
+            set: { enabled in
+                appState.updateSettings { $0.soundFeedback.isEnabled = enabled }
+            }
+        )
+    }
+
+    private func soundChoiceBinding(for event: SoundFeedbackEvent) -> Binding<SoundChoice> {
+        Binding(
+            get: { appState.settings.soundFeedback.choice(for: event) },
+            set: { newChoice in
+                appState.updateSettings {
+                    $0.soundFeedback.setChoice(newChoice, for: event)
+                }
+            }
+        )
+    }
+
+    private func userSoundDisplayName(_ fileName: String) -> String {
+        let base = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+        return base.isEmpty ? fileName : base
+    }
+
+    private func fallbackSoundChoiceTitle(_ choice: SoundChoice) -> String {
+        switch choice {
+        case .none:
+            return L("无（静音）", "None (Silent)")
+        case let .system(name):
+            return L("\(name)（不可用）", "\(name) (Unavailable)")
+        case let .coreAudioSystem(fileName):
+            let base = SoundFeedbackCatalogSpec.coreAudioEntry(for: fileName)?.displayName ?? fileName
+            return L("\(base)（不可用）", "\(base) (Unavailable)")
+        case let .userSound(fileName):
+            let base = userSoundDisplayName(fileName)
+            return L("\(base)（不可用）", "\(base) (Unavailable)")
+        }
     }
 
     private var appearanceSettings: some View {
@@ -2524,7 +2711,7 @@ private enum SettingsSection: CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .general: L("语言、布局与文件保存", "Language, layout, and file saving")
+        case .general: L("语言、布局、音效与文件保存", "Language, layout, sound feedback, and file saving")
         case .appearance: L("主题配色与面板背景", "Themes and panel backdrop")
         case .screenshot: L("截图样式与标注习惯", "Output style and annotations")
         case .history: L("历史上限、存储与清理", "Limits, storage, and cleanup")
