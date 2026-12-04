@@ -75,6 +75,10 @@ public sealed partial class HistoryWindow : Window
     private bool _contextMenuOpen;
     private bool _pendingReload;
     private bool _pendingKeepSelection;
+    private bool _pendingPreserveScroll;
+    private bool _suppressSearchChanged;
+    private double? _pendingScrollOffset;
+    private int _reloadGeneration;
     private TypedEventHandler<AppWindow, AppWindowClosingEventArgs>? _closing;
     private TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs>? _activated;
     private double _scale = 1;
@@ -122,7 +126,7 @@ public sealed partial class HistoryWindow : Window
 
         _historyChanged = (_, _) => DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_destroying && AppWindow.IsVisible) Reload(keepSelection: true);
+            if (!_destroying && AppWindow.IsVisible && !_hiding) Reload(keepSelection: true, preserveScroll: _clothesline);
         });
         _history.Changed += _historyChanged;
 
@@ -163,6 +167,7 @@ public sealed partial class HistoryWindow : Window
         CloseActiveMenus();
         _pendingReload = false;
         _pendingKeepSelection = false;
+        _pendingPreserveScroll = false;
         _query?.Cancel();
         _query?.Dispose();
         _query = null;
@@ -171,7 +176,7 @@ public sealed partial class HistoryWindow : Window
         _searchDelay.Dispose();
         _trackingTarget = false;
         _foreground.Changed -= _foregroundChanged;
-        _dragCancellation?.Dispose();
+        ResetDragState();
         _slide.Dispose();
         _folderGrid?.Destroy();
         _folderGrid = null;
@@ -227,7 +232,7 @@ public sealed partial class HistoryWindow : Window
             // 用户点穿面板进了下层应用：它就是之后的粘贴目标。焦点切换完成后再读前台窗口。
             DispatcherQueue.TryEnqueue(RememberExternalTarget);
             // 拖拽中、或点在面板范围内（透明区域点穿）都不收起，与 mac 版一致。
-            if (_dragging || CursorInsideFrame()) return;
+            if (IsDragging || CursorInsideFrame()) return;
         }
         if (_settings.Current.AutoHidePanels) Hide();
     }
@@ -272,12 +277,17 @@ public sealed partial class HistoryWindow : Window
         // 先记下当前前台窗口，粘贴时要切回去。
         _target = _pasteTarget.CaptureForeground();
         _recentTarget = default;
+        _searchDelay.Stop();
+        ResetDragState();
         _folderGrid?.ClosePopup(refocusParent: false);
         CloseGroupEditor(refocus: false);
         CloseDeleteConfirmation(refocus: false);
-        ExitMultiSelect(refreshCards: false);
-        _search.Text = "";
-        SelectFilter(0, reload: false);
+        ExitMultiSelect(refreshCards: true);
+        if (!_clothesline)
+        {
+            SetSearchTextSilently("");
+            SelectFilter(0, reload: false);
+        }
         HideBanner();
         _slide.Stop(); // 正在滑出时再次呼出：停下来，直接回到展开位置
         _hiding = false;
@@ -292,7 +302,7 @@ public sealed partial class HistoryWindow : Window
             Log.Info($"晾衣架显示：{WindowHelper.DescribeStyle(Hwnd)}");
         }
         FocusInput();
-        Reload();
+        Reload(keepSelection: _clothesline, preserveScroll: _clothesline);
         if (!wasVisible)
         {
             _slide.Run(HiddenPosition, new PointInt32(_frame.X, _frame.Y), SlideIn);
@@ -307,44 +317,103 @@ public sealed partial class HistoryWindow : Window
         && rendered.Text == query.Text && rendered.Filter == query.Filter
         && rendered.FavoritesOnly == query.FavoritesOnly && rendered.ExcludingFolderMembers == query.ExcludingFolderMembers;
 
-    /// <summary>复用已显示的卡片：只刷新相对时间、回到第一张，晾衣架重新播放入场摆动。</summary>
-    private void ReuseRenderedCards()
+    /// <summary>复用已显示的卡片：刷新相对时间，晾衣架重新播放入场摆动；保留视图时维持当前选中与滚动位置。</summary>
+    private void ReuseRenderedCards(bool preserveView)
     {
+        var gen = ++_reloadGeneration;
         var now = DateTimeOffset.Now;
         foreach (var item in _items) item.RefreshTime(now);
         if (_clothesline && now < _introUntil) foreach (var slot in _slots) slot.PlayIntro();
-        Select(0, animate: false);
-        _scroller.ChangeView(0, null, null, disableAnimation: true);
+        if (preserveView)
+        {
+            if (_items.Count == 0)
+            {
+                _selected = -1;
+            }
+            else if (_selected < 0 || _selected >= _items.Count)
+            {
+                Select(0, animate: false, bringIntoView: false);
+            }
+            else
+            {
+                SetCardSelected(_selected, true);
+            }
+            if (_pendingScrollOffset is { } saved)
+            {
+                _pendingScrollOffset = null;
+                ScheduleRestoreScrollOffset(saved, gen);
+            }
+            UpdateToolbarActionStates();
+            UpdateCollapsedFilterChip();
+        }
+        else
+        {
+            _pendingScrollOffset = null;
+            Select(0, animate: false);
+            _scroller.ChangeView(0, null, null, disableAnimation: true);
+        }
+    }
+
+    private void ScheduleRestoreScrollOffset(double offset, int generation)
+    {
+        if (!AppWindow.IsVisible)
+        {
+            _pendingScrollOffset = offset;
+            return;
+        }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_destroying || generation != _reloadGeneration || !AppWindow.IsVisible) return;
+            _scroller.ChangeView(Math.Min(offset, _scroller.ScrollableWidth), null, null, disableAnimation: true);
+        });
+    }
+
+    private void RefreshClotheslineAfterDismiss()
+    {
+        if (!_clothesline || _destroying || AppWindow.IsVisible) return;
+        Reload(keepSelection: true, preserveScroll: true);
     }
 
     /// <summary>滑出后隐藏。</summary>
     public void Hide()
     {
         if (!AppWindow.IsVisible || _hiding) return;
-        CloseActiveMenus();
         _pendingReload = false;
         _pendingKeepSelection = false;
+        _pendingPreserveScroll = false;
+        ResetDragState();
+        EndIntro();
+        _searchDelay.Stop();
+        CloseActiveMenus();
         _folderGrid?.ClosePopup(refocusParent: false);
         CloseGroupEditor(refocus: false);
-        ExitMultiSelect(refreshCards: false);
+        ExitMultiSelect(refreshCards: true);
         _hiding = true;
         _slide.Run(new PointInt32(_frame.X, _frame.Y), HiddenPosition, SlideOut, () =>
         {
             _hiding = false;
             _trackingTarget = false;
             AppWindow.Hide();
+            if (_clothesline && !_destroying && _renderedVersion != _history.Version)
+            {
+                RefreshClotheslineAfterDismiss();
+            }
         });
     }
 
     /// <summary>粘贴前立刻隐藏，不等动画，让焦点尽快回到目标窗口。</summary>
     private void HideNow()
     {
-        CloseActiveMenus();
         _pendingReload = false;
         _pendingKeepSelection = false;
+        _pendingPreserveScroll = false;
+        ResetDragState();
+        EndIntro();
+        _searchDelay.Stop();
+        CloseActiveMenus();
         _folderGrid?.ClosePopup(refocusParent: false);
         CloseGroupEditor(refocus: false);
-        ExitMultiSelect(refreshCards: false);
+        ExitMultiSelect(refreshCards: true);
         _slide.Stop();
         _hiding = false;
         _trackingTarget = false;
@@ -390,6 +459,9 @@ public sealed partial class HistoryWindow : Window
     private void BuildChrome()
     {
         var text = _root.Children.Count > 0 ? _search.Text : ""; // 第一次构建时还没有搜索框
+        ResetDragState();
+        ++_reloadGeneration;
+        _pendingScrollOffset = null;
         CloseActiveMenus();
         ClearCardCache();
         _root.Children.Clear();
@@ -405,8 +477,9 @@ public sealed partial class HistoryWindow : Window
             BuildCardsChrome();
         }
 
-        _search.Text = text;
+        SetSearchTextSilently(text);
         _filterPills[_filterIndex].SetSelected(true);
+        UpdateCollapsedFilterChip();
         _searchFocused = false;
         _items.Clear();
         _loadedRecordCount = 0;
@@ -487,17 +560,27 @@ public sealed partial class HistoryWindow : Window
         return host;
     }
 
+    private Color FilterTint(int index) => index switch
+    {
+        0 => _palette.Accent,
+        1 => _palette.KindText,
+        2 => _palette.KindLink,
+        3 => _palette.KindImage,
+        4 => _palette.Warning,
+        5 => _palette.AccentSecondary,
+        _ => _palette.Accent,
+    };
+
     /// <summary>筛选胶囊：全部 / 文本 / 链接 / 图片 / 收藏 / 文件，前面是彩色圆点。</summary>
     private StackPanel BuildFilters(double spacing)
     {
         var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center };
         _filterPills.Clear();
         // 与 Filters 一一对应：全部 / 文本 / 链接 / 图片 / 收藏 / 文件。
-        var tints = new[] { _palette.Accent, _palette.KindText, _palette.KindLink, _palette.KindImage, _palette.Warning, _palette.AccentSecondary };
         for (var i = 0; i < Filters.Length; i++)
         {
             var index = i;
-            var pill = new FilterPill(_palette, Filters[i].Title, tints[i], () => SelectFilter(index, reload: true));
+            var pill = new FilterPill(_palette, Filters[i].Title, FilterTint(i), () => SelectFilter(index, reload: true));
             ToolTipService.SetToolTip(pill.Element, L($"{Filters[i].Title}（Ctrl+{i + 1}）", $"{Filters[i].Title} (Ctrl+{i + 1})"));
             _filterPills.Add(pill);
             filters.Children.Add(pill.Element);
@@ -536,7 +619,10 @@ public sealed partial class HistoryWindow : Window
             _search.Resources["TextControlPlaceholderForeground" + state] = Palette.Brush(_palette.TextMuted);
         }
         _search.Resources["TextControlButtonForeground"] = Palette.Brush(_palette.TextMuted);
-        _search.TextChanged += (_, _) => _searchDelay.Restart();
+        _search.TextChanged += (_, _) =>
+        {
+            if (!_suppressSearchChanged) _searchDelay.Restart();
+        };
 
         var icon = Glyph(Icons.Search, 10, _palette.TextMuted);
         icon.VerticalAlignment = VerticalAlignment.Center;
@@ -709,38 +795,55 @@ public sealed partial class HistoryWindow : Window
         new(_search.Text, Filters[_filterIndex].Filter, FavoritesOnly: IsFavoritesFilter, Offset: offset, Limit: limit,
             ExcludingFolderMembers: IsFavoritesFilter && string.IsNullOrWhiteSpace(_search.Text));
 
+    private void SetSearchTextSilently(string text)
+    {
+        _searchDelay.Stop();
+        _suppressSearchChanged = true;
+        try
+        {
+            _search.Text = text;
+        }
+        finally
+        {
+            _suppressSearchChanged = false;
+        }
+    }
+
     private void SelectFilter(int index, bool reload)
     {
         _folderGrid?.ClosePopup(refocusParent: false);
         _filterPills[_filterIndex].SetSelected(false);
         _filterIndex = (index % Filters.Length + Filters.Length) % Filters.Length;
         _filterPills[_filterIndex].SetSelected(true);
+        UpdateCollapsedFilterChip();
         if (reload) Reload();
     }
 
     private void ResetToLatest()
     {
-        _search.Text = "";
+        SetSearchTextSilently("");
         SelectFilter(0, reload: true);
     }
 
     /// <summary>重新查询。搜索在后台线程执行，新的查询会取消上一次。</summary>
-    private async void Reload(bool keepSelection = false)
+    private async void Reload(bool keepSelection = false, bool preserveScroll = false)
     {
         if (_destroying) return;
-        if (_contextMenuOpen || _toolbarMenuOpen)
+        if (_contextMenuOpen || _toolbarMenuOpen || IsDragging)
         {
             _pendingReload = true;
             _pendingKeepSelection |= keepSelection;
+            _pendingPreserveScroll |= preserveScroll;
             return;
         }
         _pendingReload = false;
         _pendingKeepSelection = false;
+        _pendingPreserveScroll = false;
         _query?.Cancel();
         var query = CurrentQuery(limit: keepSelection ? Math.Max(PageSize, _loadedRecordCount) : PageSize);
-        if (!keepSelection && _items.Count > 0 && IsRendered(query))
+        if (IsRendered(query))
         {
-            ReuseRenderedCards();
+            ReuseRenderedCards(preserveView: preserveScroll);
             return;
         }
         var cancellation = _query = new CancellationTokenSource();
@@ -754,10 +857,11 @@ public sealed partial class HistoryWindow : Window
                 Groups: _history.Groups(),
                 Membership: _history.GroupMembershipIndex()), token);
             if (_destroying || token.IsCancellationRequested) return;
-            if (_contextMenuOpen || _toolbarMenuOpen)
+            if (_contextMenuOpen || _toolbarMenuOpen || IsDragging)
             {
                 _pendingReload = true;
                 _pendingKeepSelection |= keepSelection;
+                _pendingPreserveScroll |= preserveScroll;
                 return;
             }
 
@@ -771,6 +875,8 @@ public sealed partial class HistoryWindow : Window
             _folderGrid?.Reload();
 
             var previous = keepSelection ? SelectedItem?.Id : null;
+            var savedOffset = preserveScroll ? (_pendingScrollOffset ?? _scroller.HorizontalOffset) : 0;
+            var gen = ++_reloadGeneration;
             if (_selected >= 0 && _selected < _items.Count) SetCardSelected(_selected, false);
             // 筛选刷新不重挂带合成动画的晾衣架节点；原查询重开仍走整排复用。
             if (_clothesline) ClearCardCache();
@@ -803,11 +909,24 @@ public sealed partial class HistoryWindow : Window
                 _body.Children.Insert(1, _empty);
             }
             var index = previous is null ? 0 : _items.FindIndex(c => c.Id == previous);
-            Select(Math.Max(0, index), animate: false);
-            if (!keepSelection) _scroller.ChangeView(0, null, null, disableAnimation: true);
+            Select(Math.Max(0, index), animate: false, bringIntoView: !preserveScroll || index < 0);
+            if (!preserveScroll)
+            {
+                _pendingScrollOffset = null;
+                _scroller.ChangeView(0, null, null, disableAnimation: true);
+            }
+            else if (_items.Count > 0 && savedOffset > 0)
+            {
+                ScheduleRestoreScrollOffset(savedOffset, gen);
+            }
+            else
+            {
+                _pendingScrollOffset = null;
+            }
             UpdateOpenFolderCardIndicator();
             if (_isMultiSelecting) SyncMultiSelectUI();
             UpdateToolbarActionStates();
+            UpdateCollapsedFilterChip();
         }
         catch (OperationCanceledException)
         {
@@ -963,11 +1082,13 @@ public sealed partial class HistoryWindow : Window
 
     private void DrainPendingReload()
     {
-        if (!_pendingReload || _contextMenuOpen || _toolbarMenuOpen || _destroying) return;
+        if (!_pendingReload || _contextMenuOpen || _toolbarMenuOpen || IsDragging || _destroying) return;
         var keepSelection = _pendingKeepSelection;
+        var preserveScroll = _pendingPreserveScroll;
         _pendingReload = false;
         _pendingKeepSelection = false;
-        DispatcherQueue.TryEnqueue(() => Reload(keepSelection));
+        _pendingPreserveScroll = false;
+        DispatcherQueue.TryEnqueue(() => Reload(keepSelection, preserveScroll));
     }
 
     private void ShowCardContextMenu(FrameworkElement element, IPanelCard card, ContextRequestedEventArgs args)
@@ -1110,7 +1231,7 @@ public sealed partial class HistoryWindow : Window
         return item;
     }
 
-    private void Select(int index, bool animate = true)
+    private void Select(int index, bool animate = true, bool bringIntoView = true)
     {
         if (_items.Count == 0)
         {
@@ -1121,8 +1242,11 @@ public sealed partial class HistoryWindow : Window
         if (_selected >= 0 && _selected < _items.Count) SetCardSelected(_selected, false);
         _selected = Math.Clamp(index, 0, _items.Count - 1);
         SetCardSelected(_selected, true);
-        FrameworkElement element = _clothesline ? _slots[_selected].Element : _items[_selected].Element;
-        element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = animate, HorizontalAlignmentRatio = 0.5 });
+        if (bringIntoView)
+        {
+            FrameworkElement element = _clothesline ? _slots[_selected].Element : _items[_selected].Element;
+            element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = animate, HorizontalAlignmentRatio = 0.5 });
+        }
         UpdateToolbarActionStates();
     }
 
@@ -1196,10 +1320,15 @@ public sealed partial class HistoryWindow : Window
                 }
                 return;
             case VirtualKey.Escape:
-                if (_dragging) break;
+                if (IsDragging) break;
                 if (_folderGrid?.IsOpen == true) _folderGrid.ClosePopup();
                 else if (_isMultiSelecting) ExitMultiSelect();
-                else if (_search.Text.Length > 0) _search.Text = "";
+                else if (_search.Text.Length > 0)
+                {
+                    SetSearchTextSilently("");
+                    Reload();
+                    ScheduleToolbarCollapse();
+                }
                 else Hide();
                 break;
             case VirtualKey.Tab:
@@ -1242,6 +1371,7 @@ public sealed partial class HistoryWindow : Window
             {
                 Notice?.Invoke(this, L("已复制到剪贴板，请在目标窗口手动粘贴。", "Copied to clipboard. Paste manually in the target window."));
             }
+            RefreshClotheslineAfterDismiss();
         }
         catch (Exception error)
         {

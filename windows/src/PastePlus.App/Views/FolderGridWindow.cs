@@ -15,6 +15,7 @@ using PastePlus.Core.Presentation;
 using PastePlus.Core.Services;
 using PastePlus.Core.Settings;
 using PastePlus.Native.Windowing;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.System;
@@ -57,6 +58,8 @@ internal sealed class FolderGridWindow : Window
     private bool _pendingReload;
     private bool _pendingRender;
     private bool _destroying;
+    private Guid? _activeDragSessionId;
+    private Border? _liftedTile;
     private readonly TypedEventHandler<AppWindow, AppWindowClosingEventArgs> _closing;
     private readonly TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs> _activated;
 
@@ -100,9 +103,14 @@ internal sealed class FolderGridWindow : Window
 
     public bool IsOpen => _openFolderId is not null && AppWindow.IsVisible;
     public Guid? OpenFolderId => _openFolderId;
+    public bool IsDragging => _activeDragSessionId.HasValue;
 
     public Func<ClipboardRecord, Task>? PasteRequested;
     public Func<ClipboardRecord, Task>? CopyRequested;
+    public Func<Guid, ClipboardRecord, DataPackage, Task<bool>>? DragPreparing;
+    public Func<Guid, bool>? DragActivated;
+    public Action<Guid>? DragCancelled;
+    public Func<Guid, ClipboardRecord, DataPackageOperation, Task>? DragEnded;
     public Action<ClipboardRecord>? PinRequested;
     public Action<ClipboardRecord>? TodoRequested;
     public Action<ClipboardRecord>? QrRequested;
@@ -114,7 +122,7 @@ internal sealed class FolderGridWindow : Window
     public Action<bool>? OpenChanged;
     public Action? OutsideDeactivated;
 
-    private nint Hwnd => Win32Interop.GetWindowFromWindowId(AppWindow.Id);
+    internal nint Hwnd => Win32Interop.GetWindowFromWindowId(AppWindow.Id);
 
     /// <summary>点卡片关闭气泡时，外部失焦会先关闭气泡，0.4 秒内同卡片点击不再重新打开。</summary>
     public bool ShouldIgnoreClick(Guid folderId) =>
@@ -129,6 +137,9 @@ internal sealed class FolderGridWindow : Window
         IReadOnlyList<ClipboardGroupSummary> groups,
         IReadOnlyDictionary<Guid, List<Guid>> membership)
     {
+        _pendingReload = false;
+        _pendingRender = false;
+        ResetDragVisuals();
         _summary = summary;
         _openFolderId = summary.Id;
         _dismissedFolderId = null;
@@ -153,7 +164,7 @@ internal sealed class FolderGridWindow : Window
     public void Reload()
     {
         if (_destroying || _openFolderId is not { } id || !AppWindow.IsVisible) return;
-        if (_menuOpen)
+        if (_menuOpen || _activeDragSessionId.HasValue)
         {
             _pendingReload = true;
             return;
@@ -167,13 +178,18 @@ internal sealed class FolderGridWindow : Window
         CloseActiveMenu();
         _pendingReload = false;
         _pendingRender = false;
-        if (_openFolderId is null && !AppWindow.IsVisible) return;
+        if (_openFolderId is null && !AppWindow.IsVisible)
+        {
+            ResetDragVisuals();
+            return;
+        }
         _dismissedFolderId = _openFolderId;
         _dismissedAt = DateTimeOffset.UtcNow;
         _openFolderId = null;
         _summary = null;
         _members.Clear();
         _tiles.Clear();
+        ResetDragVisuals();
         AppWindow.Hide();
         OpenChanged?.Invoke(false);
         if (refocusParent && _parentHwnd != 0)
@@ -191,7 +207,36 @@ internal sealed class FolderGridWindow : Window
         _pendingReload = false;
         _pendingRender = false;
         _openFolderId = null;
+        ResetDragVisuals();
         Close();
+    }
+
+    public void ResetDragVisuals()
+    {
+        _activeDragSessionId = null;
+        if (_liftedTile is not null)
+        {
+            _liftedTile.Opacity = 1;
+            _liftedTile = null;
+        }
+        TransparentWindow.SetMouseTransparent(Hwnd, false);
+        DrainPendingUpdates();
+    }
+
+    private void DrainPendingUpdates()
+    {
+        if (_menuOpen || _activeDragSessionId.HasValue || _destroying || !IsOpen) return;
+        if (_pendingReload)
+        {
+            _pendingReload = false;
+            _pendingRender = false;
+            DispatcherQueue.TryEnqueue(Reload);
+        }
+        else if (_pendingRender)
+        {
+            _pendingRender = false;
+            DispatcherQueue.TryEnqueue(Render);
+        }
     }
 
     private void CloseActiveMenu()
@@ -203,10 +248,10 @@ internal sealed class FolderGridWindow : Window
 
     private void OnDeactivated()
     {
-        if (_destroying || !IsOpen || _menuOpen) return;
+        if (_destroying || !IsOpen || _menuOpen || _activeDragSessionId.HasValue) return;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_destroying || !IsOpen || _menuOpen) return;
+            if (_destroying || !IsOpen || _menuOpen || _activeDragSessionId.HasValue) return;
             var fg = WindowHelper.ForegroundWindow();
             if (fg == Hwnd) return;
             if (fg == _parentHwnd)
@@ -229,7 +274,7 @@ internal sealed class FolderGridWindow : Window
                 Membership: _history.GroupMembershipIndex(),
                 Members: _history.GroupMembers(folderId)));
             if (_destroying || gen != _loadGeneration || _openFolderId != folderId) return;
-            if (_menuOpen)
+            if (_menuOpen || _activeDragSessionId.HasValue)
             {
                 _pendingReload = true;
                 return;
@@ -276,7 +321,7 @@ internal sealed class FolderGridWindow : Window
     private void Render()
     {
         if (_summary is null || _destroying) return;
-        if (_menuOpen)
+        if (_menuOpen || _activeDragSessionId.HasValue)
         {
             _pendingRender = true;
             return;
@@ -482,6 +527,103 @@ internal sealed class FolderGridWindow : Window
             await PasteRecordAsync(record);
         };
         tile.ContextRequested += (_, args) => ShowTileContextMenu(tile, record, index, args);
+        if (DragPreparing is { } dragPreparing && DragActivated is { } dragActivated && DragEnded is { } dragEnded)
+        {
+            tile.CanDrag = true;
+            Guid? tileDragSessionId = null;
+            tile.DragStarting += async (_, args) =>
+            {
+                if (_destroying || !IsOpen || _menuOpen || _activeDragSessionId.HasValue)
+                {
+                    args.Cancel = true;
+                    return;
+                }
+                var sessionId = Guid.NewGuid();
+                _activeDragSessionId = sessionId;
+                _selectedIndex = index;
+                UpdateTileSelection(scroll: false);
+
+                var deferral = args.GetDeferral();
+                var prepared = false;
+                try
+                {
+                    args.AllowedOperations = DataPackageOperation.Copy;
+                    prepared = await dragPreparing(sessionId, record, args.Data);
+                    if (!prepared || _destroying || _activeDragSessionId != sessionId || !IsOpen)
+                    {
+                        args.Cancel = true;
+                        if (_activeDragSessionId == sessionId) ResetDragVisuals();
+                        if (prepared && !_destroying) DragCancelled?.Invoke(sessionId);
+                        return;
+                    }
+                    tileDragSessionId = sessionId;
+                }
+                catch (Exception error)
+                {
+                    Log.Error("收藏夹准备拖拽数据失败", error);
+                    args.Cancel = true;
+                    tileDragSessionId = null;
+                    if (_activeDragSessionId == sessionId) ResetDragVisuals();
+                    if (prepared && !_destroying) DragCancelled?.Invoke(sessionId);
+                    return;
+                }
+                finally
+                {
+                    deferral.Complete();
+                }
+
+                if (!prepared || _destroying || _activeDragSessionId != sessionId || !IsOpen || !dragActivated(sessionId))
+                {
+                    var stillActive = _activeDragSessionId == sessionId;
+                    if (stillActive)
+                    {
+                        tileDragSessionId = null;
+                        ResetDragVisuals();
+                    }
+                    if (prepared && !_destroying && stillActive)
+                    {
+                        DragCancelled?.Invoke(sessionId);
+                    }
+                    return;
+                }
+
+                _liftedTile = tile;
+                tile.Opacity = 0.35;
+                TransparentWindow.SetMouseTransparent(Hwnd, true, alpha: 64);
+            };
+            tile.DropCompleted += async (_, args) =>
+            {
+                tile.Opacity = 1;
+                if (ReferenceEquals(_liftedTile, tile)) _liftedTile = null;
+
+                var sessionId = tileDragSessionId;
+                tileDragSessionId = null;
+                if (sessionId is not { } id) return;
+
+                try
+                {
+                    if (!_destroying)
+                    {
+                        await dragEnded(id, record, args.DropResult);
+                    }
+                }
+                catch (Exception error)
+                {
+                    Log.Error("收藏夹结束拖拽失败", error);
+                }
+                finally
+                {
+                    if (_activeDragSessionId == id)
+                    {
+                        ResetDragVisuals();
+                    }
+                    else if (!_destroying && IsOpen && !_menuOpen && !_activeDragSessionId.HasValue)
+                    {
+                        DrainPendingUpdates();
+                    }
+                }
+            };
+        }
         return tile;
     }
 
@@ -536,7 +678,7 @@ internal sealed class FolderGridWindow : Window
     private void ShowTileContextMenu(FrameworkElement tile, ClipboardRecord record, int index, ContextRequestedEventArgs args)
     {
         args.Handled = true;
-        if (_destroying || !IsOpen) return;
+        if (_destroying || !IsOpen || _activeDragSessionId.HasValue) return;
         _selectedIndex = index;
         UpdateTileSelection(scroll: false);
 
@@ -554,17 +696,7 @@ internal sealed class FolderGridWindow : Window
                 _menuOpen = false;
                 _activeMenu = null;
             }
-            if (_pendingReload && !_menuOpen && !_destroying && IsOpen)
-            {
-                _pendingReload = false;
-                _pendingRender = false;
-                DispatcherQueue.TryEnqueue(Reload);
-            }
-            else if (_pendingRender && !_menuOpen && !_destroying && IsOpen)
-            {
-                _pendingRender = false;
-                DispatcherQueue.TryEnqueue(Render);
-            }
+            DrainPendingUpdates();
         };
         _menuOpen = true;
         _activeMenu = menu;
@@ -774,6 +906,11 @@ internal sealed class FolderGridWindow : Window
                 _activeMenu?.Hide();
                 e.Handled = true;
             }
+            return;
+        }
+        if (_activeDragSessionId.HasValue && e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
             return;
         }
         var cols = M.Columns(_members.Count);

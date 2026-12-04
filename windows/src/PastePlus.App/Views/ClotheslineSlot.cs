@@ -150,6 +150,16 @@ internal sealed class ClotheslineSlot : IDisposable
     /// <summary>拖拽中被拎起的卡片变淡，表示它正在被拖走。</summary>
     public void SetLifted(bool lifted) => Element.Opacity = lifted ? 0.35 : 1;
 
+    /// <summary>拖拽等场景下指针可能离开窗口而收不到 PointerExited，主动清除悬停和按下态并恢复角度与缩放。</summary>
+    public void ClearPointerState()
+    {
+        if (!_hover && !_pressed) return;
+        _hover = false;
+        _pressed = false;
+        if (_settled) Rotate(TargetAngle, response: 0.26, damping: 0.72);
+        Scale();
+    }
+
     /// <summary>用户点了卡片：入场摆动立刻收住，临界阻尼，很快停稳且不回弹。</summary>
     public void CutIntro()
     {

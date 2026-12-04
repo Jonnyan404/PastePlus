@@ -12,5 +12,7 @@ internal sealed class Debouncer : IDisposable
 
     public void Restart() => _timer.Restart();
 
+    public void Stop() => _timer.Stop();
+
     public void Dispose() => _timer.Dispose();
 }

@@ -40,12 +40,15 @@ public sealed partial class HistoryWindow
     private Border? _toolbarCollapsed;
     private Border? _toolbarExpanded;
     private TextBlock? _collapsedCount;
+    private StackPanel? _collapsedFilterHost;
     private bool _pointerOverToolbar;
     private bool _searchFocused;
     private DateTimeOffset _introUntil;
     /// <summary>面板呼出后用户最后点进的外部窗口；为空时用呼出前的前台窗口。</summary>
     private WindowHandle _recentTarget;
-    private bool _dragging;
+    private ClotheslineDropPolicy.SessionTracker _dragSession;
+    private bool IsDragging => _dragSession.IsActive;
+    private ClotheslineSlot? _liftedSlot;
     /// <summary>拖拽结束后立即卸载的 Esc 监听，不拦截用户按键。</summary>
     private DragCancellationMonitor? _dragCancellation;
     private (int X, int Y) _dragOrigin;
@@ -165,11 +168,14 @@ public sealed partial class HistoryWindow
     {
         _collapsedCount = Label("", 11, _palette.TextSecondary, FontWeights.SemiBold);
         _collapsedCount.VerticalAlignment = VerticalAlignment.Center;
+        _collapsedFilterHost = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         _collapsedCollectingHost = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         var handle = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         handle.Children.Add(Glyph(Icons.Search, 11, _palette.TextSecondary));
+        handle.Children.Add(_collapsedFilterHost);
         handle.Children.Add(_collapsedCount);
         handle.Children.Add(_collapsedCollectingHost);
+        UpdateCollapsedFilterChip();
         _toolbarCollapsed = ToolbarSurface(handle, new Thickness(14, 0, 14, 0), 14);
         _toolbarCollapsed.Height = 28;
         _toolbarCollapsed.Tapped += (_, _) => ExpandToolbar();
@@ -278,13 +284,52 @@ public sealed partial class HistoryWindow
         _search.Text.Length == 0 && !_searchFocused && _deleteDialog is null
         && _groupEditor is null && !_isMultiSelecting && !_toolbarMenuOpen && !_contextMenuOpen;
 
+    private void UpdateCollapsedFilterChip()
+    {
+        if (!_clothesline || _collapsedFilterHost is null) return;
+        _collapsedFilterHost.Children.Clear();
+        if (_filterIndex <= 0 || _filterIndex >= Filters.Length)
+        {
+            _collapsedFilterHost.Visibility = Visibility.Collapsed;
+            UpdateHitRegion();
+            return;
+        }
+        var tint = FilterTint(_filterIndex);
+        var dot = new Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = Palette.Brush(tint),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var text = Label(Filters[_filterIndex].Title, 10.5, tint, FontWeights.SemiBold);
+        text.VerticalAlignment = VerticalAlignment.Center;
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        content.Children.Add(dot);
+        content.Children.Add(text);
+        var chip = new Border
+        {
+            Padding = new Thickness(7, 2.5, 7, 2.5),
+            CornerRadius = new CornerRadius(_palette.CardCorner == 0 ? 0 : Math.Min(10, _palette.PillCorner)),
+            Background = Palette.Brush(tint, _palette.IsDark ? 0.2 : 0.12),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = content,
+        };
+        _collapsedFilterHost.Children.Add(chip);
+        _collapsedFilterHost.Visibility = Visibility.Visible;
+        UpdateHitRegion();
+    }
+
     // ───────────── 卡片与入场 ─────────────
 
-    /// <summary>每次呼出：工具条收起，接下来一小段时间内挂上的卡片从偏转位置晃回静止角度。</summary>
+    /// <summary>每次呼出：无搜索词时工具条收起（有搜索词时保持展开，因为收起胶囊里不含搜索框，与 CanCollapseToolbar 一致），接下来一小段时间内挂上的卡片从偏转位置晃回静止角度。</summary>
     private void BeginPresentation()
     {
         _pointerOverToolbar = false;
-        CollapseToolbar();
+        // Windows 收起胶囊不含 _search（与 CanCollapseToolbar 一致，区别于 macOS 始终展示 PanelSearchField），有搜索词时保持展开。
+        if (_search.Text.Length > 0) ExpandToolbar();
+        else CollapseToolbar();
+        UpdateCollapsedFilterChip();
         _trackingTarget = true;
         _introUntil = DateTimeOffset.Now + IntroDuration;
     }
@@ -363,6 +408,85 @@ public sealed partial class HistoryWindow
 
     // ───────────── 拖拽到其他应用 ─────────────
 
+    private async Task<bool> PrepareDragAsync(Guid sessionId, ClipboardRecord record, DataPackage data, ClotheslineSlot? slot = null)
+    {
+        if (_destroying || _isMultiSelecting || IsDragging || !AppWindow.IsVisible || _hiding) return false;
+        EndIntro();
+        if (slot is not null)
+        {
+            var idx = _slots.IndexOf(slot);
+            if (idx >= 0) Select(idx);
+        }
+        _dragSession.Begin(sessionId);
+        _liftedSlot = slot;
+        _dragOrigin = WindowHelper.CursorPosition();
+        _dragCancellation?.Dispose();
+        _dragCancellation = null;
+        try
+        {
+            _dragCancellation = new DragCancellationMonitor();
+            await FillDragDataAsync(data, record);
+        }
+        catch (Exception error)
+        {
+            Log.Error("准备拖拽内容失败", error);
+            CancelDragSession(sessionId);
+            if (!_destroying) ShowDragFailedBanner();
+            return false;
+        }
+        if (_destroying || !_dragSession.Matches(sessionId) || !AppWindow.IsVisible || _hiding)
+        {
+            CancelDragSession(sessionId);
+            return false;
+        }
+        return true;
+    }
+
+    private bool ActivateDragSession(Guid sessionId, ClotheslineSlot? slot = null)
+    {
+        if (_destroying || !_dragSession.Matches(sessionId) || !AppWindow.IsVisible || _hiding)
+        {
+            CancelDragSession(sessionId);
+            return false;
+        }
+        slot?.SetLifted(true);
+        _root.Opacity = 0.25;
+        TransparentWindow.SetMouseTransparent(Hwnd, true);
+        return true;
+    }
+
+    private void CancelDragSession(Guid sessionId)
+    {
+        if (_dragSession.Matches(sessionId)) ResetDragState();
+    }
+
+    private void ResetDragState()
+    {
+        var hadState = _dragSession.IsActive || _dragCancellation is not null || _liftedSlot is not null || (_clothesline && _root.Opacity < 1);
+        _dragSession.Reset();
+        _dragCancellation?.Dispose();
+        _dragCancellation = null;
+        if (_liftedSlot is { } lifted)
+        {
+            lifted.SetLifted(false);
+            lifted.ClearPointerState();
+            _liftedSlot = null;
+        }
+        _folderGrid?.ResetDragVisuals();
+        if (_clothesline)
+        {
+            _root.Opacity = 1;
+            TransparentWindow.SetMouseTransparent(Hwnd, false);
+            if (!_destroying) UpdateHitRegion();
+        }
+        if (hadState && !_destroying) DrainPendingReload();
+    }
+
+    private void ShowDragFailedBanner() => ShowBanner(
+        L("无法拖放：原始数据不可用，或文件已被移动或删除。请重新复制后再试。", "Cannot drag: original data is unavailable, or the file was moved or deleted. Copy again and retry."),
+        Icons.Warning,
+        _palette.Danger);
+
     /// <summary>
     /// 卡片可以拖到其他应用里：对方接收拖放就直接放进去；不接收时切到落点所在的窗口模拟 Ctrl+V。
     /// 拖拽期间面板变淡，并且整个窗口暂时不接收鼠标，否则落点在面板范围内时下层应用收不到 drop。
@@ -372,42 +496,43 @@ public sealed partial class HistoryWindow
         if (slot.Card is not HistoryCard recordCard) return;
         var element = recordCard.Element;
         element.CanDrag = true;
+        Guid? slotDragSessionId = null;
         element.DragStarting += async (_, args) =>
         {
-            if (_isMultiSelecting)
-            {
-                args.Cancel = true;
-                return;
-            }
+            var sessionId = Guid.NewGuid();
+            var prepared = false;
             var deferral = args.GetDeferral();
             try
             {
-                EndIntro();
-                Select(_slots.IndexOf(slot));
-                _dragging = true;
-                _dragOrigin = WindowHelper.CursorPosition();
-                _dragCancellation = new DragCancellationMonitor();
                 args.AllowedOperations = DataPackageOperation.Copy;
-                await FillDragDataAsync(args.Data, recordCard.Record);
-            }
-            catch (Exception error)
-            {
-                Log.Error("准备拖拽内容失败", error);
-                args.Cancel = true;
-                _dragCancellation?.Dispose();
-                _dragCancellation = null;
-                _dragging = false;
-                return;
+                prepared = await PrepareDragAsync(sessionId, recordCard.Record, args.Data, slot);
+                if (prepared)
+                {
+                    slotDragSessionId = sessionId;
+                }
+                else
+                {
+                    args.Cancel = true;
+                }
             }
             finally
             {
                 deferral.Complete();
             }
-            slot.SetLifted(true);
-            _root.Opacity = 0.25;
-            TransparentWindow.SetMouseTransparent(Hwnd, true);
+            if (prepared && !ActivateDragSession(sessionId, slot))
+            {
+                if (slotDragSessionId == sessionId) slotDragSessionId = null;
+            }
         };
-        element.DropCompleted += async (_, args) => await EndDragAsync(slot, args.DropResult);
+        element.DropCompleted += async (_, args) =>
+        {
+            var sessionId = slotDragSessionId;
+            slotDragSessionId = null;
+            if (sessionId is { } id)
+            {
+                await EndDragAsync(id, recordCard.Record, args.DropResult, slot, closesFolder: false);
+            }
+        };
     }
 
     private async Task FillDragDataAsync(DataPackage data, ClipboardRecord record)
@@ -426,41 +551,59 @@ public sealed partial class HistoryWindow
         if (record.Kind == ClipboardKind.Link && Uri.TryCreate(text, UriKind.Absolute, out var uri)) data.SetWebLink(uri);
     }
 
-    private async Task EndDragAsync(ClotheslineSlot slot, DataPackageOperation result)
+    private async Task EndDragAsync(Guid sessionId, ClipboardRecord record, DataPackageOperation result, ClotheslineSlot? slot, bool closesFolder)
     {
-        if (!_dragging) return;
+        if (_destroying || !_dragSession.Matches(sessionId)) return;
         var (x, y) = WindowHelper.CursorPosition();
         var cancelledByUser = _dragCancellation?.Cancelled == true;
+        var origin = _dragOrigin;
+        var folderHwnd = _folderGrid?.Hwnd ?? 0;
+        // 窗口还不接收鼠标时取落点窗口，否则拿到的会是面板自己或收藏夹弹窗。
+        var dropWindow = TransparentWindow.TopLevelWindowAt(x, y);
+
+        _dragSession.Reset();
         _dragCancellation?.Dispose();
         _dragCancellation = null;
-        // 窗口还不接收鼠标时取落点窗口，否则拿到的会是面板自己。
-        var dropWindow = TransparentWindow.TopLevelWindowAt(x, y);
+        if (_liftedSlot is { } lifted)
+        {
+            lifted.SetLifted(false);
+            lifted.ClearPointerState();
+        }
+        if (slot is not null && !ReferenceEquals(slot, _liftedSlot))
+        {
+            slot.SetLifted(false);
+            slot.ClearPointerState();
+        }
+        _liftedSlot = null;
+        _folderGrid?.ResetDragVisuals();
+        if (closesFolder) _folderGrid?.ClosePopup(refocusParent: false);
         TransparentWindow.SetMouseTransparent(Hwnd, false);
+        UpdateHitRegion();
         _root.Opacity = 1;
-        slot.SetLifted(false);
-        _dragging = false;
 
         var scale = Math.Max(0.5, _root.XamlRoot?.RasterizationScale ?? 1);
-        var distance = Math.Sqrt(Math.Pow(x - _dragOrigin.X, 2) + Math.Pow(y - _dragOrigin.Y, 2)) / scale;
+        var distance = Math.Sqrt(Math.Pow(x - origin.X, 2) + Math.Pow(y - origin.Y, 2)) / scale;
         switch (ClotheslineDropPolicy.Outcome(result != DataPackageOperation.None, distance, cancelledByUser))
         {
             case ClotheslineDropOutcome.AcceptedNatively:
                 ShowBanner(L("已拖放到目标应用", "Dropped into target app"), Icons.Paste, _palette.Accent);
+                DrainPendingReload();
                 return;
             case ClotheslineDropOutcome.Cancelled:
                 ShowBanner(L("已取消拖放", "Drag canceled"), Icons.Close, _palette.TextMuted);
+                DrainPendingReload();
                 return;
         }
 
         // 目标不接收拖放：切到落点所在的窗口模拟粘贴；落点找不到窗口时用当前的粘贴目标兜底。
-        var record = ((HistoryCard)slot.Card).Record;
-        var target = dropWindow != 0 && dropWindow != Hwnd ? new WindowHandle(dropWindow) : PasteTargetWindow;
+        var target = dropWindow != 0 && dropWindow != Hwnd && dropWindow != folderHwnd ? new WindowHandle(dropWindow) : PasteTargetWindow;
         try
         {
             if (target.IsEmpty)
             {
                 await _history.CopyAsync(record);
                 ShowBanner(L("已复制到剪贴板", "Copied to clipboard"), Icons.Copy, _palette.TextMuted);
+                DrainPendingReload();
                 return;
             }
             HideNow();
@@ -468,6 +611,7 @@ public sealed partial class HistoryWindow
             {
                 Notice?.Invoke(this, L("已复制到剪贴板，请在目标窗口手动粘贴。", "Copied to clipboard. Paste manually in the target window."));
             }
+            RefreshClotheslineAfterDismiss();
         }
         catch (Exception error)
         {

@@ -56,6 +56,7 @@ public sealed partial class HistoryWindow
                 {
                     if (await _history.PasteAsync(record, PasteTargetWindow) == PastePlus.Core.Platform.PasteOutcome.CopiedOnly)
                         Notice?.Invoke(this, L("已复制到剪贴板，请在目标窗口手动粘贴。", "Copied to clipboard. Paste manually in the target window."));
+                    RefreshClotheslineAfterDismiss();
                 }
                 catch (Exception error)
                 {
@@ -79,9 +80,17 @@ public sealed partial class HistoryWindow
             OpenChanged = _ => UpdateOpenFolderCardIndicator(),
             OutsideDeactivated = () =>
             {
+                if (IsDragging) return;
                 if (_settings.Current.AutoHidePanels) Hide();
             },
         };
+        if (_clothesline)
+        {
+            _folderGrid.DragPreparing = (sessionId, record, data) => PrepareDragAsync(sessionId, record, data);
+            _folderGrid.DragActivated = sessionId => ActivateDragSession(sessionId);
+            _folderGrid.DragCancelled = CancelDragSession;
+            _folderGrid.DragEnded = (sessionId, record, result) => EndDragAsync(sessionId, record, result, slot: null, closesFolder: true);
+        }
         return _folderGrid;
     }
 

@@ -87,10 +87,11 @@ public static unsafe partial class TransparentWindow
 
     /// <summary>
     /// 让整个窗口暂时不接收鼠标（拖拽卡片时用）：鼠标和拖放都会落到下层窗口，否则落点在面板范围内时
-    /// 下层应用收不到 drop。分层窗口用 255 的整体不透明度，外观不变。
+    /// 下层应用收不到 drop。非持久分层窗口可通过 <paramref name="alpha"/> 同步调整整体不透明度。
     /// </summary>
-    public static void SetMouseTransparent(nint window, bool transparent)
+    public static void SetMouseTransparent(nint window, bool transparent, byte alpha = 255)
     {
+        if (window == 0) return;
         var hwnd = (HWND)(void*)window;
         var style = (WINDOW_EX_STYLE)(uint)PInvoke.GetWindowLongPtr(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE);
         // 本来就是分层窗口（晾衣架）时只切换 WS_EX_TRANSPARENT，不能动分层属性，否则透明背景会变成不透明。
@@ -99,9 +100,14 @@ public static unsafe partial class TransparentWindow
             persistent = !PInvoke.GetProp(hwnd, prop).IsNull;
         var flags = persistent ? WINDOW_EX_STYLE.WS_EX_TRANSPARENT : WINDOW_EX_STYLE.WS_EX_LAYERED | WINDOW_EX_STYLE.WS_EX_TRANSPARENT;
         var next = transparent ? style | flags : style & ~flags;
-        if (next == style) return;
-        PInvoke.SetWindowLongPtr(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE, (nint)(uint)next);
-        if (transparent && !persistent) PInvoke.SetLayeredWindowAttributes(hwnd, default, 255, LAYERED_WINDOW_ATTRIBUTES_FLAGS.LWA_ALPHA);
+        if (next != style)
+        {
+            PInvoke.SetWindowLongPtr(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE, (nint)(uint)next);
+        }
+        if (transparent && !persistent)
+        {
+            PInvoke.SetLayeredWindowAttributes(hwnd, default, alpha, LAYERED_WINDOW_ATTRIBUTES_FLAGS.LWA_ALPHA);
+        }
     }
 
     /// <summary>屏幕坐标处的顶层窗口（物理像素），没有时返回 0。</summary>

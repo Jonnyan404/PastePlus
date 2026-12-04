@@ -68,4 +68,31 @@ public class ClotheslineTests
         Assert.Equal(ClotheslineDropOutcome.NeedsSynthesizedPaste, ClotheslineDropPolicy.Outcome(false, ClotheslineDropPolicy.CancelDistance, cancelledByUser: false));
         Assert.Equal(ClotheslineDropOutcome.Cancelled, ClotheslineDropPolicy.Outcome(false, 500, cancelledByUser: true));
     }
+
+    [Fact]
+    public void DragSessionTrackerValidatesActiveSession()
+    {
+        var tracker = new ClotheslineDropPolicy.SessionTracker();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        Assert.False(tracker.IsActive);
+        Assert.False(tracker.Matches(first));
+
+        // 发起拖拽后，即使源视图（如收藏夹气泡）已离窗，只要未复位，原会话仍有效。
+        tracker.Begin(first);
+        Assert.True(tracker.IsActive);
+        Assert.True(tracker.Matches(first));
+        Assert.False(tracker.Matches(second));
+
+        // 新拖拽会取代旧会话，旧会话迟到的结束回调必须被忽略。
+        tracker.Begin(second);
+        Assert.False(tracker.Matches(first));
+        Assert.True(tracker.Matches(second));
+
+        // 面板隐藏或形态切换调用 Reset 后，当前会话失效。
+        tracker.Reset();
+        Assert.False(tracker.IsActive);
+        Assert.False(tracker.Matches(second));
+    }
 }

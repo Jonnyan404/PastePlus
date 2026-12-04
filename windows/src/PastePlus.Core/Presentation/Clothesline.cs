@@ -77,4 +77,22 @@ public static class ClotheslineDropPolicy
         if (cancelledByUser || dropDistance < CancelDistance) return ClotheslineDropOutcome.Cancelled;
         return ClotheslineDropOutcome.NeedsSynthesizedPaste;
     }
+
+    /// <summary>
+    /// 跨拖拽生命周期追踪当前活跃拖放会话，与 mac 版 ClotheslineDropPolicy.SessionTracker 相同：
+    /// 即使拖拽源（如收藏夹气泡）中途关闭，只要未复位，原会话仍有效；新拖拽或面板复位会使旧会话失效。
+    /// </summary>
+    public struct SessionTracker : IEquatable<SessionTracker>
+    {
+        public Guid? ActiveSessionId { get; private set; }
+        public readonly bool IsActive => ActiveSessionId.HasValue;
+        public void Begin(Guid sessionId) => ActiveSessionId = sessionId;
+        public readonly bool Matches(Guid sessionId) => ActiveSessionId == sessionId;
+        public void Reset() => ActiveSessionId = null;
+        public readonly bool Equals(SessionTracker other) => ActiveSessionId == other.ActiveSessionId;
+        public override readonly bool Equals(object? obj) => obj is SessionTracker other && Equals(other);
+        public override readonly int GetHashCode() => ActiveSessionId.GetHashCode();
+        public static bool operator ==(SessionTracker left, SessionTracker right) => left.Equals(right);
+        public static bool operator !=(SessionTracker left, SessionTracker right) => !left.Equals(right);
+    }
 }
