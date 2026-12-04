@@ -20,6 +20,16 @@ enum ScreenshotToolbarTooltipID: Hashable {
     case cancel
 }
 
+struct ScreenshotToolbarHotKeys: Equatable {
+    let pin: String?
+    let copy: String?
+    let save: String?
+    let longScreenshot: String?
+    let ocr: String?
+    let record: String?
+    let colorPicker: String?
+}
+
 struct ScreenshotToolbarTooltipContent: Equatable {
     let title: String
     let detail: String
@@ -29,8 +39,7 @@ struct ScreenshotToolbarTooltipContent: Equatable {
         for id: ScreenshotToolbarTooltipID,
         isPickingColor: Bool,
         isOCRPresented: Bool,
-        pinHotKeyDisplay: String,
-        copyHotKeyDisplay: String
+        hotKeys: ScreenshotToolbarHotKeys
     ) -> ScreenshotToolbarTooltipContent {
         switch id {
         case .line:
@@ -77,10 +86,12 @@ struct ScreenshotToolbarTooltipContent: Equatable {
                     shortcut: "Esc"
                 )
             }
+            let formatHint = L("⇧ 切换格式", "⇧ Format")
+            let shortcutText = hotKeys.colorPicker.map { "\($0) · \(formatHint)" } ?? formatHint
             return ScreenshotToolbarTooltipContent(
                 title: L("取色器", "Color Picker"),
                 detail: L("吸取屏幕像素颜色，单击即可复制", "Sample any pixel color; click to copy"),
-                shortcut: L("⇧ 切换格式", "⇧ Format")
+                shortcut: shortcutText
             )
         case .undo:
             return ScreenshotToolbarTooltipContent(
@@ -98,19 +109,19 @@ struct ScreenshotToolbarTooltipContent: Equatable {
             return ScreenshotToolbarTooltipContent(
                 title: L("保存图片", "Save"),
                 detail: L("将当前截图导出为 PNG 文件", "Export the screenshot as a PNG file"),
-                shortcut: nil
+                shortcut: hotKeys.save
             )
         case .record:
             return ScreenshotToolbarTooltipContent(
                 title: L("区域录屏", "Record"),
                 detail: L("录制选区画面并导出为 MP4 或 GIF", "Record the selected region as MP4 or GIF"),
-                shortcut: nil
+                shortcut: hotKeys.record
             )
         case .longScreenshot:
             return ScreenshotToolbarTooltipContent(
                 title: L("长截图", "Long Screenshot"),
                 detail: L("滚动选区内容并自动拼接长图", "Scroll inside the region to stitch a long image"),
-                shortcut: nil
+                shortcut: hotKeys.longScreenshot
             )
         case .ocr:
             if isOCRPresented {
@@ -123,19 +134,20 @@ struct ScreenshotToolbarTooltipContent: Equatable {
             return ScreenshotToolbarTooltipContent(
                 title: L("文字识别（OCR）", "OCR Text"),
                 detail: L("识别截图中的文字，支持复制与翻译", "Recognize text in the capture to copy or translate"),
-                shortcut: nil
+                shortcut: hotKeys.ocr
             )
         case .pin:
             return ScreenshotToolbarTooltipContent(
                 title: L("贴图到屏幕", "Pin to Screen"),
                 detail: L("将当前截图置顶悬浮在桌面上", "Float the screenshot above other windows"),
-                shortcut: pinHotKeyDisplay
+                shortcut: hotKeys.pin
             )
         case .copy:
+            let copyShortcut = hotKeys.copy.map { "\($0) / ↵" } ?? "↵"
             return ScreenshotToolbarTooltipContent(
                 title: L("复制到剪贴板", "Copy to Clipboard"),
                 detail: L("复制截图并关闭（也可双击选区）", "Copy capture and close (or double-click selection)"),
-                shortcut: "\(copyHotKeyDisplay) / ↵"
+                shortcut: copyShortcut
             )
         case .cancel:
             return ScreenshotToolbarTooltipContent(

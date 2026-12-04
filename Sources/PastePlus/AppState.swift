@@ -749,6 +749,11 @@ final class AppState: ObservableObject {
         settings.ocrScreenshotHotKey = set.ocrScreenshot
         settings.pinHotKey = set.pin
         settings.copyHotKey = set.copy
+        settings.screenshotSaveHotKey = set.screenshotSave
+        settings.screenshotLongCaptureHotKey = set.screenshotLongCapture
+        settings.screenshotOCRHotKey = set.screenshotOCR
+        settings.screenshotRecordHotKey = set.screenshotRecord
+        settings.screenshotColorPickerHotKey = set.screenshotColorPicker
         settings.previousScreenshotRegionHotKey = set.previousScreenshotRegion
         settings.nextScreenshotRegionHotKey = set.nextScreenshotRegion
         settings.quickActions = set.quickActions
@@ -774,6 +779,11 @@ final class AppState: ObservableObject {
             settings.ocrScreenshotHotKey = sanitized.set.ocrScreenshot
             settings.pinHotKey = sanitized.set.pin
             settings.copyHotKey = sanitized.set.copy
+            settings.screenshotSaveHotKey = sanitized.set.screenshotSave
+            settings.screenshotLongCaptureHotKey = sanitized.set.screenshotLongCapture
+            settings.screenshotOCRHotKey = sanitized.set.screenshotOCR
+            settings.screenshotRecordHotKey = sanitized.set.screenshotRecord
+            settings.screenshotColorPickerHotKey = sanitized.set.screenshotColorPicker
             settings.previousScreenshotRegionHotKey = sanitized.set.previousScreenshotRegion
             settings.nextScreenshotRegionHotKey = sanitized.set.nextScreenshotRegion
         }

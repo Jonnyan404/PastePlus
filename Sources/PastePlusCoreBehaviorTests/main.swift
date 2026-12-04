@@ -141,6 +141,7 @@ struct PastePlusCoreBehaviorTests {
         unsetHotKeysAreDistinctAndDoNotMatch()
         collageHotKeyDefaultsAndDecodesWhenMissing()
         screenshotHotKeyAndStyleDefaultsAndDecodesWhenMissing()
+        screenshotPanelActionHotKeysDefaultsMigrationAndPolicies()
         screenshotRegionMemoryAndPickedColorFormatting()
         pickedColorSamplingConvertsToSRGBAndIgnoresDimOverlay()
         screenshotSelectionAndSnapPolicies()
@@ -3576,6 +3577,112 @@ struct PastePlusCoreBehaviorTests {
             ScreenshotStyle(mosaicBlockSize: 100).mosaicBlockSize,
             ScreenshotStyle.mosaicBlockSizeRange.upperBound
         )
+    }
+
+    private static func screenshotPanelActionHotKeysDefaultsMigrationAndPolicies() {
+        let defaults = AppSettings()
+        expectEqual(defaults.screenshotSaveHotKey, HotKey(keyCode: 1, modifierFlags: 0x0010_0000)) // ⌘S
+        expectEqual(defaults.screenshotLongCaptureHotKey, HotKey(keyCode: 1, modifierFlags: 0)) // S
+        expectEqual(defaults.screenshotOCRHotKey, HotKey(keyCode: 31, modifierFlags: 0)) // O
+        expectEqual(defaults.screenshotRecordHotKey, HotKey(keyCode: 15, modifierFlags: 0)) // R
+        expectEqual(defaults.screenshotColorPickerHotKey, HotKey(keyCode: 8, modifierFlags: 0)) // C
+
+        // All default hotkeys across AppSettings must be pairwise distinct.
+        let defaultSet = HotKeyAssignmentSet.from(settings: defaults)
+        let allDefaultKeys = defaultSet.allSlots.map { defaultSet.hotKey(for: $0) }
+        expectTrue(HotKeyConflictPolicy.areDistinct(allDefaultKeys), "All default AppSettings hotkeys should be distinct")
+        expectTrue(HotKeyAssignmentPolicy.sanitizeLoaded(defaultSet).cleared.isEmpty)
+
+        // Legacy settings.json missing the 5 new fields decodes to defaults.
+        do {
+            let decoded = try JSONDecoder().decode(PersistentSettings.self, from: Data(#"{"retentionDays":30}"#.utf8))
+            expectEqual(decoded.screenshotSaveHotKey, .screenshotSaveDefault)
+            expectEqual(decoded.screenshotLongCaptureHotKey, .screenshotLongCaptureDefault)
+            expectEqual(decoded.screenshotOCRHotKey, .screenshotOCRDefault)
+            expectEqual(decoded.screenshotRecordHotKey, .screenshotRecordDefault)
+            expectEqual(decoded.screenshotColorPickerHotKey, .screenshotColorPickerDefault)
+            expectEqual(decoded.domainSettings.screenshotSaveHotKey, .screenshotSaveDefault)
+            expectEqual(decoded.domainSettings.screenshotLongCaptureHotKey, .screenshotLongCaptureDefault)
+            expectEqual(decoded.domainSettings.screenshotOCRHotKey, .screenshotOCRDefault)
+            expectEqual(decoded.domainSettings.screenshotRecordHotKey, .screenshotRecordDefault)
+            expectEqual(decoded.domainSettings.screenshotColorPickerHotKey, .screenshotColorPickerDefault)
+        } catch {
+            expectTrue(false, "PersistentSettings should decode missing screenshot action hotkeys to defaults")
+        }
+
+        // Custom and .unset values round-trip cleanly.
+        do {
+            var custom = AppSettings()
+            custom.screenshotSaveHotKey = HotKey(keyCode: 1, modifierFlags: 0x0010_0000 | 0x0002_0000) // ⇧⌘S
+            custom.screenshotLongCaptureHotKey = .unset
+            custom.screenshotOCRHotKey = HotKey(keyCode: 31, modifierFlags: 0x0010_0000) // ⌘O
+            custom.screenshotRecordHotKey = .unset
+            custom.screenshotColorPickerHotKey = HotKey(keyCode: 3, modifierFlags: 0) // F
+            let encoded = try JSONEncoder().encode(PersistentSettings(settings: custom))
+            let restored = try JSONDecoder().decode(PersistentSettings.self, from: encoded).domainSettings
+            expectEqual(restored.screenshotSaveHotKey, custom.screenshotSaveHotKey)
+            expectEqual(restored.screenshotLongCaptureHotKey, .unset)
+            expectEqual(restored.screenshotOCRHotKey, custom.screenshotOCRHotKey)
+            expectEqual(restored.screenshotRecordHotKey, .unset)
+            expectEqual(restored.screenshotColorPickerHotKey, custom.screenshotColorPickerHotKey)
+        } catch {
+            expectTrue(false, "Custom and unset screenshot action hotkeys should round-trip")
+        }
+
+        // Upgrade safety: if an existing slot already uses ⌘S, sanitizeLoaded preserves the existing slot
+        // and clears .screenshotSave rather than wiping the user's pre-existing binding.
+        var upgrading = HotKeyAssignmentSet.from(settings: defaults)
+        upgrading.favorite = .screenshotSaveDefault // ⌘S already bound to favorite
+        let sanitizedUpgrade = HotKeyAssignmentPolicy.sanitizeLoaded(upgrading)
+        expectEqual(sanitizedUpgrade.set.favorite, .screenshotSaveDefault)
+        expectEqual(sanitizedUpgrade.set.screenshotSave, .unset)
+        expectEqual(sanitizedUpgrade.cleared, [.screenshotSave])
+
+        // Protected .screenshot cannot be stolen by any new screenshot panel slot.
+        let stealAttempt = HotKeyAssignmentPolicy.assign(
+            defaultSet.screenshot,
+            to: .screenshotSave,
+            in: defaultSet
+        )
+        expectTrue(stealAttempt.rejected)
+        expectEqual(stealAttempt.blockedBy, .screenshot)
+        expectEqual(stealAttempt.set.screenshot, defaultSet.screenshot)
+
+        // HotKey.matches distinguishes S / ⌘S / ⌥⌘S and C / ⌘C exactly.
+        let cmdBit: UInt = 0x0010_0000
+        let optBit: UInt = 0x0008_0000
+        expectTrue(HotKey.screenshotLongCaptureDefault.matches(keyCode: 1, modifierFlags: 0))
+        expectFalse(HotKey.screenshotLongCaptureDefault.matches(keyCode: 1, modifierFlags: cmdBit))
+        expectFalse(HotKey.screenshotLongCaptureDefault.matches(keyCode: 1, modifierFlags: cmdBit | optBit))
+
+        expectTrue(HotKey.screenshotSaveDefault.matches(keyCode: 1, modifierFlags: cmdBit))
+        expectFalse(HotKey.screenshotSaveDefault.matches(keyCode: 1, modifierFlags: 0))
+        expectFalse(HotKey.screenshotSaveDefault.matches(keyCode: 1, modifierFlags: cmdBit | optBit))
+
+        let optionCommandS = HotKey(keyCode: 1, modifierFlags: 0x0010_0000 | 0x0008_0000)
+        expectTrue(optionCommandS.matches(keyCode: 1, modifierFlags: cmdBit | optBit))
+        expectFalse(optionCommandS.matches(keyCode: 1, modifierFlags: cmdBit))
+        expectFalse(optionCommandS.matches(keyCode: 1, modifierFlags: 0))
+
+        expectTrue(HotKey.screenshotColorPickerDefault.matches(keyCode: 8, modifierFlags: 0))
+        expectFalse(HotKey.screenshotColorPickerDefault.matches(keyCode: 8, modifierFlags: cmdBit))
+        expectTrue(HotKey.copyDefault.matches(keyCode: 8, modifierFlags: cmdBit))
+        expectFalse(HotKey.copyDefault.matches(keyCode: 8, modifierFlags: 0))
+
+        // AppSettingsChange reports hotKeysChanged == true when any of the 5 new hotkeys changes.
+        let keyPaths: [WritableKeyPath<AppSettings, HotKey>] = [
+            \.screenshotSaveHotKey,
+            \.screenshotLongCaptureHotKey,
+            \.screenshotOCRHotKey,
+            \.screenshotRecordHotKey,
+            \.screenshotColorPickerHotKey
+        ]
+        for keyPath in keyPaths {
+            var modified = defaults
+            modified[keyPath: keyPath] = .unset
+            let change = AppSettingsChange(previous: defaults, next: modified)
+            expectTrue(change.hotKeysChanged)
+        }
     }
 
     private static func screenshotRegionMemoryAndPickedColorFormatting() {

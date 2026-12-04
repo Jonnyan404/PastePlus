@@ -296,6 +296,16 @@ public struct AppSettings: Equatable, Sendable {
     public var pinHotKey: HotKey
     /// Contextual: copy screenshot during annotate. Not a global Carbon hotkey (would steal system copy).
     public var copyHotKey: HotKey
+    /// Contextual: save screenshot during annotate (default `⌘S`). Not a global Carbon hotkey.
+    public var screenshotSaveHotKey: HotKey
+    /// Contextual: start scrolling long capture during annotate (default `S`). Not a global Carbon hotkey.
+    public var screenshotLongCaptureHotKey: HotKey
+    /// Contextual: toggle OCR panel during annotate (default `O`). Not a global Carbon hotkey.
+    public var screenshotOCRHotKey: HotKey
+    /// Contextual: open region recording popover during annotate (default `R`). Not a global Carbon hotkey.
+    public var screenshotRecordHotKey: HotKey
+    /// Contextual: toggle color picker during annotate (default `C`). Not a global Carbon hotkey.
+    public var screenshotColorPickerHotKey: HotKey
     /// Contextual: restore older remembered crop while selecting (default `,`).
     public var previousScreenshotRegionHotKey: HotKey
     /// Contextual: restore newer remembered crop while selecting (default `.`).
@@ -364,6 +374,11 @@ public struct AppSettings: Equatable, Sendable {
         ocrScreenshotHotKey: HotKey = .ocrScreenshotDefault,
         pinHotKey: HotKey = .pinDefault,
         copyHotKey: HotKey = .copyDefault,
+        screenshotSaveHotKey: HotKey = .screenshotSaveDefault,
+        screenshotLongCaptureHotKey: HotKey = .screenshotLongCaptureDefault,
+        screenshotOCRHotKey: HotKey = .screenshotOCRDefault,
+        screenshotRecordHotKey: HotKey = .screenshotRecordDefault,
+        screenshotColorPickerHotKey: HotKey = .screenshotColorPickerDefault,
         previousScreenshotRegionHotKey: HotKey = .previousScreenshotRegionDefault,
         nextScreenshotRegionHotKey: HotKey = .nextScreenshotRegionDefault,
         recentScreenshotRegions: ScreenshotRegionMemory = .empty,
@@ -400,6 +415,11 @@ public struct AppSettings: Equatable, Sendable {
         self.ocrScreenshotHotKey = ocrScreenshotHotKey
         self.pinHotKey = pinHotKey
         self.copyHotKey = copyHotKey
+        self.screenshotSaveHotKey = screenshotSaveHotKey
+        self.screenshotLongCaptureHotKey = screenshotLongCaptureHotKey
+        self.screenshotOCRHotKey = screenshotOCRHotKey
+        self.screenshotRecordHotKey = screenshotRecordHotKey
+        self.screenshotColorPickerHotKey = screenshotColorPickerHotKey
         self.previousScreenshotRegionHotKey = previousScreenshotRegionHotKey
         self.nextScreenshotRegionHotKey = nextScreenshotRegionHotKey
         self.recentScreenshotRegions = recentScreenshotRegions
@@ -474,6 +494,11 @@ public struct AppSettingsChange: Equatable, Sendable {
             || previous.ocrScreenshotHotKey != next.ocrScreenshotHotKey
             || previous.pinHotKey != next.pinHotKey
             || previous.copyHotKey != next.copyHotKey
+            || previous.screenshotSaveHotKey != next.screenshotSaveHotKey
+            || previous.screenshotLongCaptureHotKey != next.screenshotLongCaptureHotKey
+            || previous.screenshotOCRHotKey != next.screenshotOCRHotKey
+            || previous.screenshotRecordHotKey != next.screenshotRecordHotKey
+            || previous.screenshotColorPickerHotKey != next.screenshotColorPickerHotKey
             || previous.previousScreenshotRegionHotKey != next.previousScreenshotRegionHotKey
             || previous.nextScreenshotRegionHotKey != next.nextScreenshotRegionHotKey
         autoHideChanged = previous.autoHidePanels != next.autoHidePanels
@@ -1102,6 +1127,16 @@ public struct HotKey: Codable, Equatable, Sendable {
     public static let pinDefault = HotKey(keyCode: 35, modifierFlags: 0x0010_0000)
     /// ⌘C — copy screenshot during annotate.
     public static let copyDefault = HotKey(keyCode: 8, modifierFlags: 0x0010_0000)
+    /// ⌘S — save screenshot during annotate.
+    public static let screenshotSaveDefault = HotKey(keyCode: 1, modifierFlags: 0x0010_0000)
+    /// S — start scrolling long screenshot during annotate.
+    public static let screenshotLongCaptureDefault = HotKey(keyCode: 1, modifierFlags: 0)
+    /// O — toggle OCR panel during annotate.
+    public static let screenshotOCRDefault = HotKey(keyCode: 31, modifierFlags: 0)
+    /// R — open region recording popover during annotate.
+    public static let screenshotRecordDefault = HotKey(keyCode: 15, modifierFlags: 0)
+    /// C — toggle color picker during annotate.
+    public static let screenshotColorPickerDefault = HotKey(keyCode: 8, modifierFlags: 0)
     /// `,` — previous remembered screenshot region while selecting.
     public static let previousScreenshotRegionDefault = HotKey(keyCode: 43, modifierFlags: 0)
     /// `.` — next remembered screenshot region while selecting.
@@ -1162,6 +1197,11 @@ public enum HotKeySlot: Equatable, Sendable {
     case nextScreenshotRegion
     case quickAction(UUID)
     case favorite
+    case screenshotSave
+    case screenshotLongCapture
+    case screenshotOCR
+    case screenshotRecord
+    case screenshotColorPicker
 
     /// Screenshot is never stolen by another slot.
     public var isProtected: Bool { self == .screenshot }
@@ -1179,6 +1219,11 @@ public enum HotKeySlot: Equatable, Sendable {
         case .nextScreenshotRegion: L("下一截图区域", "Next Region")
         case .quickAction: L("快速操作", "Quick Action")
         case .favorite: L("收藏／取消收藏", "Favorite")
+        case .screenshotSave: L("保存图片", "Save Screenshot")
+        case .screenshotLongCapture: L("长截图", "Long Screenshot")
+        case .screenshotOCR: L("文字识别（OCR）", "OCR Text")
+        case .screenshotRecord: L("区域录屏", "Record Region")
+        case .screenshotColorPicker: L("取色器", "Color Picker")
         }
     }
 }
@@ -1196,6 +1241,11 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
     /// 动态快速操作槽位使用规则 ID 定位。
     public var quickActions: [QuickActionBinding]
     public var favorite: HotKey
+    public var screenshotSave: HotKey
+    public var screenshotLongCapture: HotKey
+    public var screenshotOCR: HotKey
+    public var screenshotRecord: HotKey
+    public var screenshotColorPicker: HotKey
 
     public init(
         history: HotKey,
@@ -1208,7 +1258,12 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
         previousScreenshotRegion: HotKey,
         nextScreenshotRegion: HotKey,
         quickActions: [QuickActionBinding],
-        favorite: HotKey = .favoriteDefault
+        favorite: HotKey = .favoriteDefault,
+        screenshotSave: HotKey = .screenshotSaveDefault,
+        screenshotLongCapture: HotKey = .screenshotLongCaptureDefault,
+        screenshotOCR: HotKey = .screenshotOCRDefault,
+        screenshotRecord: HotKey = .screenshotRecordDefault,
+        screenshotColorPicker: HotKey = .screenshotColorPickerDefault
     ) {
         self.history = history
         self.todo = todo
@@ -1221,6 +1276,11 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
         self.nextScreenshotRegion = nextScreenshotRegion
         self.quickActions = quickActions
         self.favorite = favorite
+        self.screenshotSave = screenshotSave
+        self.screenshotLongCapture = screenshotLongCapture
+        self.screenshotOCR = screenshotOCR
+        self.screenshotRecord = screenshotRecord
+        self.screenshotColorPicker = screenshotColorPicker
     }
 
     public static func from(settings: AppSettings) -> HotKeyAssignmentSet {
@@ -1235,7 +1295,12 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
             previousScreenshotRegion: settings.previousScreenshotRegionHotKey,
             nextScreenshotRegion: settings.nextScreenshotRegionHotKey,
             quickActions: settings.quickActions,
-            favorite: settings.favoriteHotKey
+            favorite: settings.favoriteHotKey,
+            screenshotSave: settings.screenshotSaveHotKey,
+            screenshotLongCapture: settings.screenshotLongCaptureHotKey,
+            screenshotOCR: settings.screenshotOCRHotKey,
+            screenshotRecord: settings.screenshotRecordHotKey,
+            screenshotColorPicker: settings.screenshotColorPickerHotKey
         )
     }
 
@@ -1243,7 +1308,11 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
         [
             .screenshot, .ocrScreenshot, .history, .todo, .collage,
             .pin, .copy, .previousScreenshotRegion, .nextScreenshotRegion
-        ] + quickActions.map { .quickAction($0.id) } + [.favorite]
+        ] + quickActions.map { .quickAction($0.id) } + [
+            .favorite,
+            .screenshotSave, .screenshotLongCapture, .screenshotOCR,
+            .screenshotRecord, .screenshotColorPicker
+        ]
     }
 
     public func hotKey(for slot: HotKeySlot) -> HotKey {
@@ -1260,6 +1329,11 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
         case .quickAction(let id):
             return quickActions.first { $0.id == id }?.hotKey ?? .unset
         case .favorite: return favorite
+        case .screenshotSave: return screenshotSave
+        case .screenshotLongCapture: return screenshotLongCapture
+        case .screenshotOCR: return screenshotOCR
+        case .screenshotRecord: return screenshotRecord
+        case .screenshotColorPicker: return screenshotColorPicker
         }
     }
 
@@ -1279,6 +1353,11 @@ public struct HotKeyAssignmentSet: Equatable, Sendable {
                 quickActions[index].hotKey = hotKey
             }
         case .favorite: favorite = hotKey
+        case .screenshotSave: screenshotSave = hotKey
+        case .screenshotLongCapture: screenshotLongCapture = hotKey
+        case .screenshotOCR: screenshotOCR = hotKey
+        case .screenshotRecord: screenshotRecord = hotKey
+        case .screenshotColorPicker: screenshotColorPicker = hotKey
         }
     }
 

@@ -409,8 +409,22 @@ final class ScreenshotCaptureController: ObservableObject {
         if case .translating = translationState { return true }
         return false
     }
-    var pinHotKeyDisplay: String { appState?.settings.pinHotKey.displayString ?? HotKey.pinDefault.displayString }
-    var copyHotKeyDisplay: String { appState?.settings.copyHotKey.displayString ?? HotKey.copyDefault.displayString }
+    private func assignedHotKeyDisplay(_ keyPath: KeyPath<AppSettings, HotKey>, fallback: HotKey) -> String? {
+        let key = appState?.settings[keyPath: keyPath] ?? fallback
+        return key.isAssigned ? key.displayString : nil
+    }
+
+    var pinHotKeyDisplay: String? { assignedHotKeyDisplay(\.pinHotKey, fallback: .pinDefault) }
+    var copyHotKeyDisplay: String? { assignedHotKeyDisplay(\.copyHotKey, fallback: .copyDefault) }
+    var saveHotKeyDisplay: String? { assignedHotKeyDisplay(\.screenshotSaveHotKey, fallback: .screenshotSaveDefault) }
+    var longCaptureHotKeyDisplay: String? {
+        assignedHotKeyDisplay(\.screenshotLongCaptureHotKey, fallback: .screenshotLongCaptureDefault)
+    }
+    var ocrHotKeyDisplay: String? { assignedHotKeyDisplay(\.screenshotOCRHotKey, fallback: .screenshotOCRDefault) }
+    var recordHotKeyDisplay: String? { assignedHotKeyDisplay(\.screenshotRecordHotKey, fallback: .screenshotRecordDefault) }
+    var colorPickerHotKeyDisplay: String? {
+        assignedHotKeyDisplay(\.screenshotColorPickerHotKey, fallback: .screenshotColorPickerDefault)
+    }
 
     var pickedColorDisplayString: String? {
         guard let pickedPreview else { return nil }
@@ -2031,15 +2045,45 @@ final class ScreenshotCaptureController: ObservableObject {
             }
         }
 
-        // Configurable pin / copy (annotation phase) — defaults ⌘P / ⌘C.
-        if phase == .annotating {
-            let settings = appState?.settings
-            if let copyKey = settings?.copyHotKey, copyKey.matches(event) {
+        // Configurable screenshot panel actions (annotation phase).
+        if phase == .annotating, let settings = appState?.settings {
+            if settings.copyHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
                 copyAndClose()
                 return true
             }
-            if let pinKey = settings?.pinHotKey, pinKey.matches(event) {
+            if settings.pinHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
                 pinToScreen()
+                return true
+            }
+            if settings.screenshotSaveHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
+                download()
+                return true
+            }
+            if settings.screenshotLongCaptureHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
+                beginScrollingCapture()
+                return true
+            }
+            if settings.screenshotOCRHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
+                toggleOCR()
+                return true
+            }
+            if settings.screenshotRecordHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
+                if isLongImageSession {
+                    statusMessage = L("当前已是长图，暂不支持区域录屏。", "Region recording is unavailable for long screenshots.")
+                    return true
+                }
+                openRecordPopover()
+                return true
+            }
+            if settings.screenshotColorPickerHotKey.matches(event) {
+                guard !event.isARepeat else { return true }
+                toggleColorPicker()
                 return true
             }
         }
@@ -2120,6 +2164,10 @@ final class ScreenshotCaptureController: ObservableObject {
 
     func openRecordPopover() {
         guard phase == .annotating, selection != nil else { return }
+        guard !isLongImageSession else {
+            statusMessage = L("当前已是长图，暂不支持区域录屏。", "Region recording is unavailable for long screenshots.")
+            return
+        }
         guard commitTextDraft() else { return }
         closeOCR()
         recordDraft = appState?.settings.screenRecordSettings ?? .default

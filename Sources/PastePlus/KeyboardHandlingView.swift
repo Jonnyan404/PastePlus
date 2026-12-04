@@ -81,18 +81,21 @@ struct KeyboardHandlingView: NSViewRepresentable {
 struct ShortcutRecorderView: NSViewRepresentable {
     @Binding var hotKey: HotKey
     var allowsUnmodified = false
+    var allowsSingleKey = false
 
     func makeNSView(context: Context) -> RecorderButton {
         let button = RecorderButton()
         button.bezelStyle = .rounded
         button.hotKey = hotKey
         button.allowsUnmodified = allowsUnmodified
+        button.allowsSingleKey = allowsSingleKey
         button.onChange = { hotKey = $0 }
         return button
     }
 
     func updateNSView(_ nsView: RecorderButton, context: Context) {
         nsView.allowsUnmodified = allowsUnmodified
+        nsView.allowsSingleKey = allowsSingleKey
         nsView.onChange = { hotKey = $0 }
         if !nsView.isActivelyRecording {
             nsView.hotKey = hotKey
@@ -105,6 +108,7 @@ struct ShortcutRecorderView: NSViewRepresentable {
         }
         var onChange: ((HotKey) -> Void)?
         var allowsUnmodified = false
+        var allowsSingleKey = false
         private var isRecording = false
         var isActivelyRecording: Bool { isRecording }
 
@@ -153,9 +157,10 @@ struct ShortcutRecorderView: NSViewRepresentable {
             let flags = event.modifierFlags
                 .intersection(.deviceIndependentFlagsMask)
                 .intersection([.command, .option, .control, .shift])
-            // 字母、数字等单键会吞掉正常输入，必须带修饰键；F1–F20 可以单独使用。
+            // 字母、数字等单键会吞掉正常输入，默认必须带修饰键；F1–F20 或显式允许单键的面板内槽位可以单独使用。
             guard !flags.isEmpty
                 || HotKey.isFunctionKey(UInt32(event.keyCode))
+                || (allowsSingleKey && KeyCodeNames.isSingleKeyAllowed(event.keyCode))
                 || (allowsUnmodified && KeyCodeNames.isPunctuation(event.keyCode)) else {
                 NSSound.beep()
                 return
@@ -214,8 +219,20 @@ extension HotKey {
 }
 
 private enum KeyCodeNames {
+    static func isLetterOrDigit(_ keyCode: UInt16) -> Bool {
+        [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17,
+            18, 19, 20, 21, 22, 23, 25, 26, 28, 29,
+            31, 32, 34, 35, 37, 38, 40, 45, 46
+        ].contains(keyCode)
+    }
+
     static func isPunctuation(_ keyCode: UInt16) -> Bool {
         [24, 27, 30, 33, 39, 41, 42, 43, 44, 47, 50].contains(keyCode)
+    }
+
+    static func isSingleKeyAllowed(_ keyCode: UInt16) -> Bool {
+        isLetterOrDigit(keyCode) || isPunctuation(keyCode)
     }
 
     static func name(for keyCode: UInt32) -> String {
@@ -247,18 +264,26 @@ private enum KeyCodeNames {
         case 28: "8"
         case 25: "9"
         case 29: "0"
+        case 24: "="
+        case 27: "-"
+        case 30: "]"
         case 31: "O"
         case 32: "U"
+        case 33: "["
         case 34: "I"
         case 35: "P"
         case 37: "L"
         case 38: "J"
+        case 39: "'"
         case 40: "K"
+        case 41: ";"
+        case 42: "\\"
         case 43: ","
         case 44: "/"
         case 45: "N"
         case 46: "M"
         case 47: "."
+        case 50: "`"
         default:
             if let index = HotKey.functionKeyCodes.firstIndex(of: keyCode) {
                 "F\(index + 1)"

@@ -142,6 +142,11 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
     public var ocrScreenshotHotKey: HotKey
     public var pinHotKey: HotKey
     public var copyHotKey: HotKey
+    public var screenshotSaveHotKey: HotKey
+    public var screenshotLongCaptureHotKey: HotKey
+    public var screenshotOCRHotKey: HotKey
+    public var screenshotRecordHotKey: HotKey
+    public var screenshotColorPickerHotKey: HotKey
     public var previousScreenshotRegionHotKey: HotKey
     public var nextScreenshotRegionHotKey: HotKey
     public var recentScreenshotRegions: ScreenshotRegionMemory
@@ -190,6 +195,11 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         case ocrScreenshotHotKey
         case pinHotKey
         case copyHotKey
+        case screenshotSaveHotKey
+        case screenshotLongCaptureHotKey
+        case screenshotOCRHotKey
+        case screenshotRecordHotKey
+        case screenshotColorPickerHotKey
         case previousScreenshotRegionHotKey
         case nextScreenshotRegionHotKey
         case recentScreenshotRegions
@@ -235,6 +245,11 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
         ocrScreenshotHotKey = settings.ocrScreenshotHotKey
         pinHotKey = settings.pinHotKey
         copyHotKey = settings.copyHotKey
+        screenshotSaveHotKey = settings.screenshotSaveHotKey
+        screenshotLongCaptureHotKey = settings.screenshotLongCaptureHotKey
+        screenshotOCRHotKey = settings.screenshotOCRHotKey
+        screenshotRecordHotKey = settings.screenshotRecordHotKey
+        screenshotColorPickerHotKey = settings.screenshotColorPickerHotKey
         previousScreenshotRegionHotKey = settings.previousScreenshotRegionHotKey
         nextScreenshotRegionHotKey = settings.nextScreenshotRegionHotKey
         recentScreenshotRegions = settings.recentScreenshotRegions
@@ -304,6 +319,16 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             ?? .ocrScreenshotDefault
         pinHotKey = try container.decodeIfPresent(HotKey.self, forKey: .pinHotKey) ?? .pinDefault
         copyHotKey = try container.decodeIfPresent(HotKey.self, forKey: .copyHotKey) ?? .copyDefault
+        screenshotSaveHotKey = try container.decodeIfPresent(HotKey.self, forKey: .screenshotSaveHotKey)
+            ?? .screenshotSaveDefault
+        screenshotLongCaptureHotKey = try container.decodeIfPresent(HotKey.self, forKey: .screenshotLongCaptureHotKey)
+            ?? .screenshotLongCaptureDefault
+        screenshotOCRHotKey = try container.decodeIfPresent(HotKey.self, forKey: .screenshotOCRHotKey)
+            ?? .screenshotOCRDefault
+        screenshotRecordHotKey = try container.decodeIfPresent(HotKey.self, forKey: .screenshotRecordHotKey)
+            ?? .screenshotRecordDefault
+        screenshotColorPickerHotKey = try container.decodeIfPresent(HotKey.self, forKey: .screenshotColorPickerHotKey)
+            ?? .screenshotColorPickerDefault
         previousScreenshotRegionHotKey = try container.decodeIfPresent(HotKey.self, forKey: .previousScreenshotRegionHotKey)
             ?? .previousScreenshotRegionDefault
         nextScreenshotRegionHotKey = try container.decodeIfPresent(HotKey.self, forKey: .nextScreenshotRegionHotKey)
@@ -353,6 +378,11 @@ public struct PersistentSettings: Codable, Equatable, Sendable {
             ocrScreenshotHotKey: ocrScreenshotHotKey,
             pinHotKey: pinHotKey,
             copyHotKey: copyHotKey,
+            screenshotSaveHotKey: screenshotSaveHotKey,
+            screenshotLongCaptureHotKey: screenshotLongCaptureHotKey,
+            screenshotOCRHotKey: screenshotOCRHotKey,
+            screenshotRecordHotKey: screenshotRecordHotKey,
+            screenshotColorPickerHotKey: screenshotColorPickerHotKey,
             previousScreenshotRegionHotKey: previousScreenshotRegionHotKey,
             nextScreenshotRegionHotKey: nextScreenshotRegionHotKey,
             recentScreenshotRegions: recentScreenshotRegions,

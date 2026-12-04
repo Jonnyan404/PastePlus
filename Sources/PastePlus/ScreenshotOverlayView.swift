@@ -202,8 +202,15 @@ struct ScreenshotOverlayView: View {
                                 for: tooltipID,
                                 isPickingColor: controller.isPickingColor,
                                 isOCRPresented: controller.isOCRPresented,
-                                pinHotKeyDisplay: controller.pinHotKeyDisplay,
-                                copyHotKeyDisplay: controller.copyHotKeyDisplay
+                                hotKeys: ScreenshotToolbarHotKeys(
+                                    pin: controller.pinHotKeyDisplay,
+                                    copy: controller.copyHotKeyDisplay,
+                                    save: controller.saveHotKeyDisplay,
+                                    longScreenshot: controller.longCaptureHotKeyDisplay,
+                                    ocr: controller.ocrHotKeyDisplay,
+                                    record: controller.recordHotKeyDisplay,
+                                    colorPicker: controller.colorPickerHotKeyDisplay
+                                )
                             ),
                             buttonFrame: buttonFrame,
                             toolbarFrame: tooltipState.toolbarFrame,
@@ -926,6 +933,61 @@ struct ScreenshotOverlayView: View {
         .zIndex(50)
     }
 
+    private var colorPickerHelpText: String {
+        if controller.isPickingColor {
+            return L("退出取色（Esc）", "Exit Color Picker (Esc)")
+        }
+        if let key = controller.colorPickerHotKeyDisplay {
+            return L("取色（\(key) · 单击复制，⇧ 切换格式）", "Color Picker (\(key) · click to copy, ⇧ to switch format)")
+        }
+        return L("取色（单击复制，⇧ 切换格式）", "Color Picker (click to copy, ⇧ to switch format)")
+    }
+
+    private var saveHelpText: String {
+        if let key = controller.saveHotKeyDisplay {
+            return L("保存到文件夹（\(key)）", "Save to Folder (\(key))")
+        }
+        return L("保存到文件夹", "Save to Folder")
+    }
+
+    private var recordHelpText: String {
+        if let key = controller.recordHotKeyDisplay {
+            return L("录制选区并导出 GIF / MP4（\(key)）", "Record region as GIF / MP4 (\(key))")
+        }
+        return L("录制选区并导出 GIF / MP4", "Record region as GIF / MP4")
+    }
+
+    private var longScreenshotHelpText: String {
+        if let key = controller.longCaptureHotKeyDisplay {
+            return L("长截图：滚动选区内容后拼接（\(key)）", "Scrolling capture: scroll to stitch (\(key))")
+        }
+        return L("长截图：滚动选区内容后拼接", "Scrolling capture: scroll to stitch")
+    }
+
+    private var ocrHelpText: String {
+        if controller.isOCRPresented {
+            return L("退出 OCR 文本模式（Esc）", "Exit OCR mode (Esc)")
+        }
+        if let key = controller.ocrHotKeyDisplay {
+            return L("识别并选择截图文字（\(key)）", "Recognize and select text (\(key))")
+        }
+        return L("识别并选择截图文字", "Recognize and select text")
+    }
+
+    private var pinHelpText: String {
+        if let key = controller.pinHotKeyDisplay {
+            return L("贴图到屏幕（\(key)）", "Pin to screen (\(key))")
+        }
+        return L("贴图到屏幕", "Pin to screen")
+    }
+
+    private var copyHelpText: String {
+        if let key = controller.copyHotKeyDisplay {
+            return L("复制到剪贴板（\(key) / 回车 / 双击选区）", "Copy to clipboard (\(key) / Return / Double-click)")
+        }
+        return L("复制到剪贴板（回车 / 双击选区）", "Copy to clipboard (Return / Double-click)")
+    }
+
     private func toolbar(
         in size: CGSize,
         selection: ScreenshotRect,
@@ -973,7 +1035,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.eyedropper, title: L("取色", "Color Picker"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: controller.isPickingColor))
-                .help(controller.isPickingColor ? L("退出取色（Esc）", "Exit Color Picker (Esc)") : L("取色（单击复制，⇧ 切换格式）", "Color Picker (click to copy, ⇧ to switch format)"))
+                .help(colorPickerHelpText)
                 .screenshotToolbarTooltip(.colorPicker, state: tooltipState)
 
                 toolbarDivider
@@ -1009,7 +1071,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.download, title: L("下载", "Save"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: false))
-                .help(L("保存到文件夹", "Save to Folder"))
+                .help(saveHelpText)
                 .screenshotToolbarTooltip(.save, state: tooltipState)
 
                 Button {
@@ -1019,7 +1081,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.record, title: L("录屏", "Record"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: controller.showRecordPopover))
-                .help(L("录制选区并导出 GIF / MP4", "Record region as GIF / MP4"))
+                .help(recordHelpText)
                 .disabled(controller.isLongImageSession)
                 .opacity(controller.isLongImageSession ? 0.45 : 1)
                 .screenshotToolbarTooltip(.record, state: tooltipState)
@@ -1031,7 +1093,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.longScreenshot, title: L("长截图", "Long Screenshot"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: false))
-                .help(L("长截图：滚动选区内容后拼接", "Scrolling capture: scroll to stitch"))
+                .help(longScreenshotHelpText)
                 .disabled(controller.isLongImageSession)
                 .opacity(controller.isLongImageSession ? 0.45 : 1)
                 .screenshotToolbarTooltip(.longScreenshot, state: tooltipState)
@@ -1043,7 +1105,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.ocr, title: L("OCR 文本", "OCR Text"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: controller.isOCRPresented))
-                .help(controller.isOCRPresented ? L("退出 OCR 文本模式（Esc）", "Exit OCR mode (Esc)") : L("识别并选择截图文字", "Recognize and select text"))
+                .help(ocrHelpText)
                 .screenshotToolbarTooltip(.ocr, state: tooltipState)
 
                 Button {
@@ -1053,7 +1115,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.pin, title: L("贴图", "Pin"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: false))
-                .help(L("贴图到屏幕（\(controller.pinHotKeyDisplay)）", "Pin to screen (\(controller.pinHotKeyDisplay))"))
+                .help(pinHelpText)
                 .screenshotToolbarTooltip(.pin, state: tooltipState)
 
                 Button {
@@ -1063,7 +1125,7 @@ struct ScreenshotOverlayView: View {
                     toolbarIcon(.copy, title: L("复制", "Copy"))
                 }
                 .buttonStyle(ScreenshotToolButtonStyle(isSelected: true))
-                .help(L("复制到剪贴板（\(controller.copyHotKeyDisplay) / 回车 / 双击选区）", "Copy to clipboard (\(controller.copyHotKeyDisplay) / Return / Double-click)"))
+                .help(copyHelpText)
                 .screenshotToolbarTooltip(.copy, state: tooltipState)
 
                 Button {

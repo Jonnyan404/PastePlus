@@ -23,6 +23,11 @@ struct SettingsPanelView: View {
     @State private var ocrScreenshotHotKey: HotKey = .ocrScreenshotDefault
     @State private var pinHotKey: HotKey = .pinDefault
     @State private var copyHotKey: HotKey = .copyDefault
+    @State private var screenshotSaveHotKey: HotKey = .screenshotSaveDefault
+    @State private var screenshotLongCaptureHotKey: HotKey = .screenshotLongCaptureDefault
+    @State private var screenshotOCRHotKey: HotKey = .screenshotOCRDefault
+    @State private var screenshotRecordHotKey: HotKey = .screenshotRecordDefault
+    @State private var screenshotColorPickerHotKey: HotKey = .screenshotColorPickerDefault
     @State private var previousScreenshotRegionHotKey: HotKey = .previousScreenshotRegionDefault
     @State private var nextScreenshotRegionHotKey: HotKey = .nextScreenshotRegionDefault
     @State private var selectedSection: SettingsSection = .general
@@ -73,6 +78,11 @@ struct SettingsPanelView: View {
             ocrScreenshotHotKey = appState.settings.ocrScreenshotHotKey
             pinHotKey = appState.settings.pinHotKey
             copyHotKey = appState.settings.copyHotKey
+            screenshotSaveHotKey = appState.settings.screenshotSaveHotKey
+            screenshotLongCaptureHotKey = appState.settings.screenshotLongCaptureHotKey
+            screenshotOCRHotKey = appState.settings.screenshotOCRHotKey
+            screenshotRecordHotKey = appState.settings.screenshotRecordHotKey
+            screenshotColorPickerHotKey = appState.settings.screenshotColorPickerHotKey
             previousScreenshotRegionHotKey = appState.settings.previousScreenshotRegionHotKey
             nextScreenshotRegionHotKey = appState.settings.nextScreenshotRegionHotKey
             historyDraft = appState.settings.historyLimits
@@ -1505,9 +1515,15 @@ struct SettingsPanelView: View {
                     ShortcutRecorderView(hotKey: assignmentBinding(for: .favorite))
                         .frame(width: 170, height: 28)
                 }
+            }
 
-                SettingsDivider()
-
+            SettingsGroup(
+                title: L("截图面板快捷键", "Screenshot Panel Shortcuts"),
+                help: L(
+                    "仅在截图面板出现后才能触发（复制、保存、长截图、OCR、录屏与取色需先框选区域）；输入文字标注时单键快捷键会自动暂停，避免误触。",
+                    "Only active after the screenshot panel appears (Copy, Save, Long Screenshot, OCR, Record, and Color Picker require an active selection). Single-key shortcuts pause while typing text annotations."
+                )
+            ) {
                 SettingsRow(
                     title: L("复制快捷键", "Copy Shortcut"),
                     help: L("截图标注时复制当前画面。", "Copy during screenshot annotation.")
@@ -1518,10 +1534,75 @@ struct SettingsPanelView: View {
 
                 SettingsDivider()
 
+                SettingsRow(
+                    title: L("保存图片", "Save Screenshot"),
+                    help: L("将当前截图导出为 PNG 文件。", "Export the screenshot as a PNG file.")
+                ) {
+                    ShortcutRecorderView(
+                        hotKey: assignmentBinding(for: .screenshotSave),
+                        allowsSingleKey: true
+                    )
+                        .frame(width: 170, height: 28)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L("长截图", "Long Screenshot"),
+                    help: L("滚动选区内容并自动拼接长图。", "Scroll inside the region to stitch a long image.")
+                ) {
+                    ShortcutRecorderView(
+                        hotKey: assignmentBinding(for: .screenshotLongCapture),
+                        allowsSingleKey: true
+                    )
+                        .frame(width: 170, height: 28)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L("文字识别（OCR）", "OCR Text"),
+                    help: L("识别截图中的文字，支持复制与翻译。", "Recognize text in the capture to copy or translate.")
+                ) {
+                    ShortcutRecorderView(
+                        hotKey: assignmentBinding(for: .screenshotOCR),
+                        allowsSingleKey: true
+                    )
+                        .frame(width: 170, height: 28)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L("区域录屏", "Record Region"),
+                    help: L("录制选区画面并导出为 MP4 或 GIF。", "Record the selected region as MP4 or GIF.")
+                ) {
+                    ShortcutRecorderView(
+                        hotKey: assignmentBinding(for: .screenshotRecord),
+                        allowsSingleKey: true
+                    )
+                        .frame(width: 170, height: 28)
+                }
+
+                SettingsDivider()
+
+                SettingsRow(
+                    title: L("取色器", "Color Picker"),
+                    help: L("吸取屏幕像素颜色，单击即可复制。", "Sample any pixel color; click to copy.")
+                ) {
+                    ShortcutRecorderView(
+                        hotKey: assignmentBinding(for: .screenshotColorPicker),
+                        allowsSingleKey: true
+                    )
+                        .frame(width: 170, height: 28)
+                }
+
+                SettingsDivider()
+
                 SettingsRow(title: L("上一截图区域", "Prev Region")) {
                     ShortcutRecorderView(
                         hotKey: assignmentBinding(for: .previousScreenshotRegion),
-                        allowsUnmodified: true
+                        allowsSingleKey: true
                     )
                         .frame(width: 170, height: 28)
                 }
@@ -1531,7 +1612,7 @@ struct SettingsPanelView: View {
                 SettingsRow(title: L("下一截图区域", "Next Region")) {
                     ShortcutRecorderView(
                         hotKey: assignmentBinding(for: .nextScreenshotRegion),
-                        allowsUnmodified: true
+                        allowsSingleKey: true
                     )
                         .frame(width: 170, height: 28)
                 }
@@ -1993,6 +2074,11 @@ struct SettingsPanelView: View {
             || ocrScreenshotHotKey != appState.settings.ocrScreenshotHotKey
             || pinHotKey != appState.settings.pinHotKey
             || copyHotKey != appState.settings.copyHotKey
+            || screenshotSaveHotKey != appState.settings.screenshotSaveHotKey
+            || screenshotLongCaptureHotKey != appState.settings.screenshotLongCaptureHotKey
+            || screenshotOCRHotKey != appState.settings.screenshotOCRHotKey
+            || screenshotRecordHotKey != appState.settings.screenshotRecordHotKey
+            || screenshotColorPickerHotKey != appState.settings.screenshotColorPickerHotKey
             || previousScreenshotRegionHotKey != appState.settings.previousScreenshotRegionHotKey
             || nextScreenshotRegionHotKey != appState.settings.nextScreenshotRegionHotKey
     }
@@ -2009,7 +2095,12 @@ struct SettingsPanelView: View {
             previousScreenshotRegion: previousScreenshotRegionHotKey,
             nextScreenshotRegion: nextScreenshotRegionHotKey,
             quickActions: quickActions,
-            favorite: favoriteHotKey
+            favorite: favoriteHotKey,
+            screenshotSave: screenshotSaveHotKey,
+            screenshotLongCapture: screenshotLongCaptureHotKey,
+            screenshotOCR: screenshotOCRHotKey,
+            screenshotRecord: screenshotRecordHotKey,
+            screenshotColorPicker: screenshotColorPickerHotKey
         )
     }
 
@@ -2061,6 +2152,11 @@ struct SettingsPanelView: View {
         nextScreenshotRegionHotKey = set.nextScreenshotRegion
         quickActions = set.quickActions
         favoriteHotKey = set.favorite
+        screenshotSaveHotKey = set.screenshotSave
+        screenshotLongCaptureHotKey = set.screenshotLongCapture
+        screenshotOCRHotKey = set.screenshotOCR
+        screenshotRecordHotKey = set.screenshotRecord
+        screenshotColorPickerHotKey = set.screenshotColorPicker
     }
 
     private func refreshAccessibilityStatus() {
