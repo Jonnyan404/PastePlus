@@ -56,6 +56,158 @@ struct HistoryPanelView: View {
 
     var body: some View {
         let _ = theme.revision
+        panelDisappearance
+    }
+
+    // MARK: - body 分段
+    //
+    // 这个 body 原先是一个表达式里串联的三十多个修饰符。Swift 6.2 的约束求解器在这种
+    // 规模下会报 `unable to type-check this expression in reasonable time`，因此按语义
+    // 切成若干段（每段不超过十个修饰符）。修饰符的应用顺序与拆分前逐条一致，渲染结果不变。
+
+    /// 收尾：调试注入与视图消失清理。
+    private var panelDisappearance: some View {
+        panelDataChanges
+            #if PASTEPLUS_DEBUG_TOOLS
+            .onReceive(appState.debugUIControl.$historyCommand, perform: handleDebugHistoryCommand)
+            .debugAutomationIdentifier(AccessibilityIdentifiers.historyPanel)
+            #endif
+            .onDisappear {
+                model.cancelPendingSearch()
+                onAutoHideSuspensionChange(false)
+            }
+    }
+
+    /// 数据变更：删除确认、资料换代与自动收起挂起。
+    private var panelDataChanges: some View {
+        panelSelectionChanges
+            .onChange(of: model.deleteConfirmation != nil) {
+                updateAutoHideSuspension()
+            }
+            .onChange(of: appState.records) {
+                model.rebuildDisplayedRecords()
+                model.ensureValidSelection()
+            }
+            .onChange(of: appState.todos) { model.sourceDataChanged() }
+            .onChange(of: appState.qrCodes) { model.sourceDataChanged() }
+            .onChange(of: appState.historyRevision) { model.reloadFolderMembers() }
+            .onChange(of: model.openFolderID) { updateAutoHideSuspension() }
+            .onChange(of: isPanelVisible) {
+                // 面板收起时网格气泡跟着关掉，不留在屏幕上。
+                if !isPanelVisible { model.closeFolder() }
+            }
+            .onChange(of: appState.groups) {
+                model.rebuildDisplayedRecords()
+                model.ensureValidSelection()
+            }
+    }
+
+    /// 查询与选中变化：筛选、搜索、结果换代与检查器。
+    private var panelSelectionChanges: some View {
+        panelLifecycle
+            .onChange(of: model.selectedFilter) {
+                appState.rememberHistoryTab(model.selectedFilter)
+                model.closeFolder()
+                if !model.canMultiSelect { model.exitMultiSelect() }
+                model.requestDatabasePage()
+            }
+            .onChange(of: model.searchText) {
+                model.scheduleSearchDebounce()
+            }
+            .onChange(of: model.debouncedSearchText) {
+                model.requestDatabasePage()
+            }
+            .onChange(of: appState.loadedHistoryQuery) {
+                // 结果换代整体放进一个动画事务：留下的卡片滑到新位置，增删的卡片淡入淡出。
+                withAnimation(reduceMotion ? nil : PanelDesign.panelAnimation) {
+                    model.resetResults()
+                }
+            }
+            .onChange(of: model.selectedItemID) {
+                // Only refresh inspector fields when the side panel is open.
+                if let mode = model.inspectorMode, !mode.isGroupEditor {
+                    model.resetInspectorForms()
+                }
+            }
+            .onChange(of: model.inspectorMode) {
+                // Keep the drawer alive while its date picker, menu, or text editor is active.
+                updateAutoHideSuspension()
+            }
+    }
+
+    /// 首屏装载、展示换代与标签页切换。
+    private var panelLifecycle: some View {
+        panelAnimations
+            .onAppear {
+                if let pendingTab = appState.consumePendingHistoryTab() {
+                    model.resetForPresentation(requestedTab: pendingTab)
+                } else {
+                    model.rebuildDisplayedRecords()
+                    model.requestDatabasePage()
+                    if model.selectedItemID == nil {
+                        model.selectFirstRecord()
+                    }
+                }
+                appState.rememberHistoryTab(model.selectedFilter)
+            }
+            .onChange(of: appState.historyPresentationID) {
+                model.resetForPresentation(requestedTab: appState.consumePendingHistoryTab())
+            }
+            .onChange(of: appState.historyTabRequestID) {
+                if let tab = appState.consumeRequestedHistoryTab() {
+                    model.applyRequestedTab(tab)
+                }
+            }
+            .onChange(of: appState.settings.historyTabs) {
+                model.syncSelectedFilterWithSettings()
+            }
+    }
+
+    /// 动画事务。
+    private var panelAnimations: some View {
+        panelChrome
+            .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: model.deleteConfirmation != nil)
+            .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.inspectorMode)
+            .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.feedback)
+            .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: appState.clipboardFeedback)
+    }
+
+    /// 面板底色、配色、键盘事件与两层浮层（横幅、删除确认）。
+    private var panelChrome: some View {
+        panelLayout
+            .premiumPanelBackground()
+            .appColorScheme()
+            .background(KeyboardHandlingView(onKeyDown: handleKey))
+            .overlay(alignment: .bottom) {
+                if let clipboardFeedback = appState.clipboardFeedback {
+                    clipboardFeedbackBanner(clipboardFeedback)
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if let feedback = model.feedback {
+                    feedbackBanner(feedback)
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .overlay {
+                if model.deleteConfirmation != nil {
+                    HistoryDeleteConfirmationScrim {
+                        HistoryDeleteConfirmationDialog(
+                            state: Binding(
+                                get: { model.deleteConfirmation ?? HistoryDeleteConfirmation(scope: .all, scopeTitle: "") },
+                                set: { model.deleteConfirmation = $0 }
+                            ),
+                            countMatching: appState.historyDeletionCount,
+                            onCancel: model.cancelDeleteConfirmation,
+                            onConfirm: model.performDelete
+                        )
+                    }
+                }
+            }
+    }
+
+    /// 几何布局与背景铺底。
+    private var panelLayout: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 header
@@ -115,117 +267,6 @@ struct HistoryPanelView: View {
             .onChange(of: appState.settings.panelBackdrop) { _, _ in
                 backdropStore.prepare(viewportSize: geometry.size, displayScale: displayScale)
             }
-        }
-        .premiumPanelBackground()
-        .appColorScheme()
-        .background(KeyboardHandlingView(onKeyDown: handleKey))
-        .overlay(alignment: .bottom) {
-            if let clipboardFeedback = appState.clipboardFeedback {
-                clipboardFeedbackBanner(clipboardFeedback)
-                    .padding(.bottom, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let feedback = model.feedback {
-                feedbackBanner(feedback)
-                    .padding(.bottom, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .overlay {
-            if model.deleteConfirmation != nil {
-                HistoryDeleteConfirmationScrim {
-                    HistoryDeleteConfirmationDialog(
-                        state: Binding(
-                            get: { model.deleteConfirmation ?? HistoryDeleteConfirmation(scope: .all, scopeTitle: "") },
-                            set: { model.deleteConfirmation = $0 }
-                        ),
-                        countMatching: appState.historyDeletionCount,
-                        onCancel: model.cancelDeleteConfirmation,
-                        onConfirm: model.performDelete
-                    )
-                }
-            }
-        }
-        .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: model.deleteConfirmation != nil)
-        .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.inspectorMode)
-        .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.feedback)
-        .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: appState.clipboardFeedback)
-        .onAppear {
-            if let pendingTab = appState.consumePendingHistoryTab() {
-                model.resetForPresentation(requestedTab: pendingTab)
-            } else {
-                model.rebuildDisplayedRecords()
-                model.requestDatabasePage()
-                if model.selectedItemID == nil {
-                    model.selectFirstRecord()
-                }
-            }
-            appState.rememberHistoryTab(model.selectedFilter)
-        }
-        .onChange(of: appState.historyPresentationID) {
-            model.resetForPresentation(requestedTab: appState.consumePendingHistoryTab())
-        }
-        .onChange(of: appState.historyTabRequestID) {
-            if let tab = appState.consumeRequestedHistoryTab() {
-                model.applyRequestedTab(tab)
-            }
-        }
-        .onChange(of: appState.settings.historyTabs) {
-            model.syncSelectedFilterWithSettings()
-        }
-        .onChange(of: model.selectedFilter) {
-            appState.rememberHistoryTab(model.selectedFilter)
-            model.closeFolder()
-            if !model.canMultiSelect { model.exitMultiSelect() }
-            model.requestDatabasePage()
-        }
-        .onChange(of: model.searchText) {
-            model.scheduleSearchDebounce()
-        }
-        .onChange(of: model.debouncedSearchText) {
-            model.requestDatabasePage()
-        }
-        .onChange(of: appState.loadedHistoryQuery) {
-            // 结果换代整体放进一个动画事务：留下的卡片滑到新位置，增删的卡片淡入淡出。
-            withAnimation(reduceMotion ? nil : PanelDesign.panelAnimation) {
-                model.resetResults()
-            }
-        }
-        .onChange(of: model.selectedItemID) {
-            // Only refresh inspector fields when the side panel is open.
-            if let mode = model.inspectorMode, !mode.isGroupEditor {
-                model.resetInspectorForms()
-            }
-        }
-        .onChange(of: model.inspectorMode) {
-            // Keep the drawer alive while its date picker, menu, or text editor is active.
-            updateAutoHideSuspension()
-        }
-        .onChange(of: model.deleteConfirmation != nil) {
-            updateAutoHideSuspension()
-        }
-        .onChange(of: appState.records) {
-            model.rebuildDisplayedRecords()
-            model.ensureValidSelection()
-        }
-        .onChange(of: appState.todos) { model.sourceDataChanged() }
-        .onChange(of: appState.qrCodes) { model.sourceDataChanged() }
-        .onChange(of: appState.historyRevision) { model.reloadFolderMembers() }
-        .onChange(of: model.openFolderID) { updateAutoHideSuspension() }
-        .onChange(of: isPanelVisible) {
-            // 面板收起时网格气泡跟着关掉，不留在屏幕上。
-            if !isPanelVisible { model.closeFolder() }
-        }
-        .onChange(of: appState.groups) {
-            model.rebuildDisplayedRecords()
-            model.ensureValidSelection()
-        }
-        #if PASTEPLUS_DEBUG_TOOLS
-        .onReceive(appState.debugUIControl.$historyCommand, perform: handleDebugHistoryCommand)
-        .debugAutomationIdentifier(AccessibilityIdentifiers.historyPanel)
-        #endif
-        .onDisappear {
-            model.cancelPendingSearch()
-            onAutoHideSuspensionChange(false)
         }
     }
 
