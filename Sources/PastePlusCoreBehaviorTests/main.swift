@@ -96,7 +96,7 @@ struct PastePlusCoreBehaviorTests {
         screenCaptureGeometryMapsSelectionLocalAndSourceRect()
         screenRecordClickPulseAndKeyHUDLogic()
         menuBarPresentationUsesVisibleIcon()
-        menuBarDropdownTabsStartWithFavorites()
+        menuBarDropdownTabsMatchUnifiedHistoryTabs()
         menuBarDropdownAnchorCentersBelowStatusItem()
         menuBarDropdownAnchorClampsToScreenEdges()
         cursorPanelAnchorFlipsToFitAroundPointer()
@@ -197,6 +197,9 @@ struct PastePlusCoreBehaviorTests {
         localizedCoreStringsFollowResolvedLanguage()
         try soundFeedbackSettingsDefaultsCodableAndPersistence()
         soundFeedbackFallbackResolutionCooldownAndChangeDetection()
+        try historyTabSettingsNormalizeReorderAndNavigate()
+        try historyTabSettingsPersistenceAndTodoShortcutRouting()
+        try combinedSoundFeedbackAndHistoryTabsPersistence()
         #if PASTEPLUS_DEBUG_TOOLS
         launchOptionsParsingAndSafetyGuards()
         debugDataDirectoryPolicyProtectsProductionData()
@@ -2491,9 +2494,11 @@ struct PastePlusCoreBehaviorTests {
         expectEqual(MenuBarPresentation.default.accessibilityDescription, "PastePlus 复制历史与待办")
     }
 
-    private static func menuBarDropdownTabsStartWithFavorites() {
-        expectEqual(MenuBarDropdownTab.default, .favorites)
-        expectEqual(MenuBarDropdownTab.allCases.map(\.title), ["收藏", "文本", "图片", "待办", "二维码"])
+    private static func menuBarDropdownTabsMatchUnifiedHistoryTabs() {
+        expectEqual(MenuBarDropdownTab.default, .all)
+        expectEqual(MenuBarDropdownTab.allCases.map(\.historyFilter), HistoryFilter.allCases)
+        expectEqual(MenuBarDropdownTab.allCases.map(\.title), ["全部", "收藏", "文本", "链接", "图片", "待办", "二维码"])
+        expectEqual(MenuBarDropdownTab.allCases.map(\.systemImage), HistoryFilter.allCases.map(\.systemImage))
         // 320pt panel, 8pt padding ×2, 8pt gap → two ~148pt cells fill the width.
         expectEqual(MenuBarDropdownLayout.mediaThumbLength(panelWidth: 320), 148)
     }
@@ -6843,7 +6848,7 @@ extension PastePlusCoreBehaviorTests {
             expectEqual(HotKeySlot.nextScreenshotRegion.settingsTitle, "Next Region")
             expectEqual(HotKeySlot.favorite.settingsTitle, "Favorite")
             expectEqual(MenuBarPresentation.default.accessibilityDescription, "PastePlus Clipboard History & Todos")
-            expectEqual(MenuBarDropdownTab.allCases.map(\.title), ["Starred", "Text", "Images", "Todos", "QR"])
+            expectEqual(MenuBarDropdownTab.allCases.map(\.title), ["All", "Favorites", "Text", "Links", "Images", "Todos", "QR"])
             expectEqual(TodoFactory.displayCategoryPath("最近待办"), "Recent Todos")
             expectEqual(TodoFactory.normalizedCategoryPath("Recent Todos"), "最近待办")
             expectEqual(ScreenRecordQuality.high.displayName, "High")
@@ -6859,7 +6864,7 @@ extension PastePlusCoreBehaviorTests {
         AppLocalization.withResolvedLanguage(.zhHans) {
             expectEqual(HotKeySlot.history.settingsTitle, "历史")
             expectEqual(TodoFactory.displayCategoryPath("最近待办"), "最近待办")
-            expectEqual(MenuBarDropdownTab.allCases.map(\.title), ["收藏", "文本", "图片", "待办", "二维码"])
+            expectEqual(MenuBarDropdownTab.allCases.map(\.title), ["全部", "收藏", "文本", "链接", "图片", "待办", "二维码"])
             expectEqual(ScreenRecordQuality.high.displayName, "高")
             expectEqual(ScreenshotAnnotationColor.presets.first?.title, "红色")
             expectEqual(CollageStylePreset.all.first?.title, "无缝")
@@ -8119,5 +8124,296 @@ extension PastePlusCoreBehaviorTests {
         var recolored = base
         recolored.soundFeedback.setChoice(.system(name: "Hero"), for: .clipboardPaste)
         expectTrue(AppSettingsChange(previous: base, next: recolored).soundFeedbackChanged)
+    }
+}
+
+extension PastePlusCoreBehaviorTests {
+    static func historyTabSettingsNormalizeReorderAndNavigate() throws {
+        // Default settings and HistoryFilter metadata.
+        let defaults = HistoryTabSettings.default
+        expectEqual(defaults.order, HistoryFilter.allCases)
+        expectEqual(defaults.hidden, [])
+        expectEqual(defaults.visibleTabs, HistoryFilter.allCases)
+        expectTrue(defaults.containsTodos)
+        expectEqual(defaults.defaultTab, .all)
+        expectEqual(defaults.defaultReturnTab, .all)
+        expectEqual(HistoryFilter.allCases.map(\.systemImage), [
+            "doc.on.clipboard", "star", "text.alignleft", "link", "photo", "checklist", "qrcode"
+        ])
+        AppLocalization.withResolvedLanguage(.en) {
+            expectEqual(HistoryFilter.allCases.map(\.title), ["All", "Favorites", "Text", "Links", "Images", "Todos", "QR"])
+            expectEqual(HistoryFilter.allCases.map(\.subtitle), [
+                "All clipboard items",
+                "Starred items & collections",
+                "Plain text items",
+                "URLs & links",
+                "Images & screenshots",
+                "Todo items",
+                "Generated QR codes"
+            ])
+        }
+        AppLocalization.withResolvedLanguage(.zhHans) {
+            expectEqual(HistoryFilter.allCases.map(\.title), ["全部", "收藏", "文本", "链接", "图片", "待办", "二维码"])
+            expectEqual(HistoryFilter.allCases.map(\.subtitle), [
+                "所有剪贴板记录",
+                "星标记录与收藏夹",
+                "纯文本记录",
+                "网址与链接",
+                "图片与截图",
+                "待办事项",
+                "已生成的二维码"
+            ])
+        }
+
+        // ANSI keyCode 1..7 mapping (5 is 23, 6 is 22).
+        expectEqual(HistoryFilter.fromShortcutKeyCode(18), 1)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(19), 2)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(20), 3)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(21), 4)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(23), 5)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(22), 6)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(26), 7)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(24), nil)
+        expectEqual(HistoryFilter.fromShortcutKeyCode(0), nil)
+
+        // Dedupe, append missing tabs in default order, sort hidden by order.
+        let deduped = HistoryTabSettings(
+            order: [.qrCodes, .text, .qrCodes, .favorites],
+            hidden: [.image, .text, .image]
+        )
+        expectEqual(deduped.order, [.qrCodes, .text, .favorites, .all, .link, .image, .todos])
+        expectEqual(deduped.hidden, [.text, .image])
+        expectEqual(deduped.visibleTabs, [.qrCodes, .favorites, .all, .link, .todos])
+        expectEqual(deduped.defaultTab, .qrCodes)
+        expectEqual(deduped.defaultReturnTab, .all)
+
+        // Unknown JSON raw values are dropped silently and normalized.
+        let unknownJSON = Data(#"{"order":["unknown","link","link","todos"],"hidden":["bogus","all","link"]}"#.utf8)
+        let decodedUnknown = try JSONDecoder().decode(HistoryTabSettings.self, from: unknownJSON)
+        expectEqual(decodedUnknown.order, [.link, .todos, .all, .favorites, .text, .image, .qrCodes])
+        expectEqual(decodedUnknown.hidden, [.link, .all])
+        expectEqual(decodedUnknown.defaultTab, .todos)
+        expectEqual(decodedUnknown.defaultReturnTab, .todos)
+
+        // All-hidden JSON keeps order[0] visible.
+        let allHiddenJSON = Data(#"{"order":["image","text"],"hidden":["all","favorites","text","link","image","todos","qrCodes"]}"#.utf8)
+        let decodedAllHidden = try JSONDecoder().decode(HistoryTabSettings.self, from: allHiddenJSON)
+        expectEqual(decodedAllHidden.visibleTabs, [.image])
+        expectFalse(decodedAllHidden.canHide(.image))
+        expectEqual(decodedAllHidden.settingVisible(.image, false), decodedAllHidden)
+
+        // Last-visible-tab protection via settingVisible.
+        var single = HistoryTabSettings.default
+        for tab in [HistoryFilter.all, .favorites, .text, .link, .image, .qrCodes] {
+            expectTrue(single.canHide(tab))
+            single = single.settingVisible(tab, false)
+        }
+        expectEqual(single.visibleTabs, [.todos])
+        expectFalse(single.canHide(.todos))
+        expectEqual(single.settingVisible(.todos, false), single)
+
+        // Reorder preserves hidden state, and re-enabling restores the reordered position.
+        let hiddenThenMoved = HistoryTabSettings.default
+            .settingVisible(.link, false)
+            .moving(.link, toOrderIndex: 1)
+        expectEqual(hiddenThenMoved.order[1], .link)
+        expectFalse(hiddenThenMoved.isVisible(.link))
+        let movedByOffset = hiddenThenMoved.moving(.link, by: 1)
+        expectEqual(movedByOffset.order[2], .link)
+        expectFalse(movedByOffset.isVisible(.link))
+        let reenabled = movedByOffset.settingVisible(.link, true)
+        expectEqual(reenabled.visibleTabs[2], .link)
+
+        // Navigation helpers: resolvedTab, advancedTab, tab(atShortcutNumber:).
+        let nav = HistoryTabSettings(
+            order: [.favorites, .text, .link, .all, .image, .todos, .qrCodes],
+            hidden: [.text, .all, .todos]
+        )
+        expectEqual(nav.visibleTabs, [.favorites, .link, .image, .qrCodes])
+        expectEqual(nav.resolvedTab(for: nil), .favorites)
+        expectEqual(nav.resolvedTab(for: .image), .image)
+        expectEqual(nav.resolvedTab(for: .text), .favorites)
+
+        expectEqual(nav.advancedTab(from: .favorites, by: 1), .link)
+        expectEqual(nav.advancedTab(from: .qrCodes, by: 1), .favorites)
+        expectEqual(nav.advancedTab(from: .favorites, by: -1), .qrCodes)
+        expectEqual(nav.advancedTab(from: .link, by: -2), .qrCodes)
+        expectEqual(nav.advancedTab(from: .text, by: 1), .favorites)
+        expectEqual(nav.advancedTab(from: .text, by: 0), .favorites)
+        expectEqual(nav.advancedTab(from: .text, by: -1), .qrCodes)
+
+        expectEqual(nav.tab(atShortcutNumber: 0), nil)
+        expectEqual(nav.tab(atShortcutNumber: 1), .favorites)
+        expectEqual(nav.tab(atShortcutNumber: 2), .link)
+        expectEqual(nav.tab(atShortcutNumber: 4), .qrCodes)
+        expectEqual(nav.tab(atShortcutNumber: 5), nil)
+    }
+
+    static func historyTabSettingsPersistenceAndTodoShortcutRouting() throws {
+        // Legacy JSON without new fields decodes to defaults.
+        let legacyData = Data("{}".utf8)
+        let legacyDecoded = try JSONDecoder().decode(PersistentSettings.self, from: legacyData)
+        expectEqual(legacyDecoded.historyTabs, .default)
+        expectEqual(legacyDecoded.openTodoInHistoryPanel, false)
+        expectEqual(legacyDecoded.lastHistoryTab, nil)
+
+        // Unknown lastHistoryTab value decodes safely to nil.
+        let futureLastTabData = Data(#"{"lastHistoryTab":"futureTab","openTodoInHistoryPanel":true}"#.utf8)
+        let futureLastTabDecoded = try JSONDecoder().decode(PersistentSettings.self, from: futureLastTabData)
+        expectEqual(futureLastTabDecoded.lastHistoryTab, nil)
+        expectEqual(futureLastTabDecoded.openTodoInHistoryPanel, true)
+
+        // Round-trip through PersistentSettings <-> AppSettings.
+        let customTabs = HistoryTabSettings(
+            order: [.todos, .favorites, .all, .text, .link, .image, .qrCodes],
+            hidden: [.qrCodes]
+        )
+        let original = AppSettings(
+            historyTabs: customTabs,
+            openTodoInHistoryPanel: true,
+            lastHistoryTab: .favorites
+        )
+        let encoded = try JSONEncoder().encode(PersistentSettings(settings: original))
+        let roundTripped = try JSONDecoder().decode(PersistentSettings.self, from: encoded).domainSettings
+        expectEqual(roundTripped.historyTabs, customTabs)
+        expectEqual(roundTripped.openTodoInHistoryPanel, true)
+        expectEqual(roundTripped.lastHistoryTab, .favorites)
+
+        // openTodoInHistoryPanel auto-disables when todos tab is hidden, and stays false when re-enabled.
+        let initDisabled = AppSettings(
+            historyTabs: HistoryTabSettings.default.settingVisible(.todos, false),
+            openTodoInHistoryPanel: true
+        )
+        expectEqual(initDisabled.openTodoInHistoryPanel, false)
+
+        var mutated = AppSettings(openTodoInHistoryPanel: true)
+        mutated.historyTabs = mutated.historyTabs.settingVisible(.todos, false)
+        mutated.normalizeHistoryTabs()
+        expectEqual(mutated.openTodoInHistoryPanel, false)
+        mutated.historyTabs = mutated.historyTabs.settingVisible(.todos, true)
+        mutated.normalizeHistoryTabs()
+        expectEqual(mutated.openTodoInHistoryPanel, false)
+
+        // PersistentSettings also clamps openTodoInHistoryPanel to false if todos is hidden in JSON.
+        let conflictingJSON = Data(#"{"historyTabs":{"order":["all"],"hidden":["todos"]},"openTodoInHistoryPanel":true}"#.utf8)
+        let decodedConflicting = try JSONDecoder().decode(PersistentSettings.self, from: conflictingJSON)
+        expectEqual(decodedConflicting.openTodoInHistoryPanel, false)
+
+        // AppSettingsChange.historyTabsChanged tracks historyTabs and openTodoInHistoryPanel.
+        let base = AppSettings()
+        var tabsChanged = base
+        tabsChanged.historyTabs = base.historyTabs.settingVisible(.qrCodes, false)
+        expectTrue(AppSettingsChange(previous: base, next: tabsChanged).historyTabsChanged)
+
+        var routingChanged = base
+        routingChanged.openTodoInHistoryPanel = true
+        expectTrue(AppSettingsChange(previous: base, next: routingChanged).historyTabsChanged)
+
+        var lastTabOnly = base
+        lastTabOnly.lastHistoryTab = .image
+        expectFalse(AppSettingsChange(previous: base, next: lastTabOnly).historyTabsChanged)
+
+        // TodoShortcutRoutingPolicy: all 4 branches.
+        let withTodos = HistoryTabSettings.default
+        let withoutTodos = HistoryTabSettings.default.settingVisible(.todos, false)
+
+        expectEqual(
+            TodoShortcutRoutingPolicy.action(
+                openTodoInHistoryPanel: false,
+                historyTabs: withTodos,
+                historyPanelVisible: false,
+                currentHistoryTab: .all
+            ),
+            .toggleStandaloneTodoPanel
+        )
+        expectEqual(
+            TodoShortcutRoutingPolicy.action(
+                openTodoInHistoryPanel: true,
+                historyTabs: withoutTodos,
+                historyPanelVisible: true,
+                currentHistoryTab: .all
+            ),
+            .toggleStandaloneTodoPanel
+        )
+        expectEqual(
+            TodoShortcutRoutingPolicy.action(
+                openTodoInHistoryPanel: true,
+                historyTabs: withTodos,
+                historyPanelVisible: false,
+                currentHistoryTab: .todos
+            ),
+            .showHistoryOnTodos
+        )
+        expectEqual(
+            TodoShortcutRoutingPolicy.action(
+                openTodoInHistoryPanel: true,
+                historyTabs: withTodos,
+                historyPanelVisible: true,
+                currentHistoryTab: .all
+            ),
+            .switchVisibleHistoryToTodos
+        )
+        expectEqual(
+            TodoShortcutRoutingPolicy.action(
+                openTodoInHistoryPanel: true,
+                historyTabs: withTodos,
+                historyPanelVisible: true,
+                currentHistoryTab: .todos
+            ),
+            .hideHistoryPanel
+        )
+    }
+
+    static func combinedSoundFeedbackAndHistoryTabsPersistence() throws {
+        // Legacy JSON missing both soundFeedback and historyTabs fields decodes safely to defaults.
+        let legacyJSON = Data(#"{"theme":"dark","autoHidePanels":false}"#.utf8)
+        let legacyDecoded = try JSONDecoder().decode(PersistentSettings.self, from: legacyJSON)
+        let legacyDomain = legacyDecoded.domainSettings
+        expectEqual(legacyDomain.soundFeedback, .default)
+        expectEqual(legacyDomain.historyTabs, .default)
+        expectEqual(legacyDomain.openTodoInHistoryPanel, false)
+        expectEqual(legacyDomain.lastHistoryTab, nil)
+
+        // Combined encode/decode round-trip with custom soundFeedback + historyTabs + openTodoInHistoryPanel + lastHistoryTab.
+        var customSound = SoundFeedbackSettings(
+            isEnabled: true,
+            volume: 0.72,
+            eventSounds: SoundFeedbackSettings.defaultEventSounds()
+        )
+        customSound.setChoice(.userSound(fileName: "click.wav"), for: .clipboardCopy)
+        customSound.setChoice(.none, for: .clipboardPaste)
+        customSound.setChoice(.system(name: "Pop"), for: .screenshotComplete)
+
+        let customTabs = HistoryTabSettings(
+            order: [.favorites, .todos, .all, .text, .link, .image, .qrCodes],
+            hidden: [.link, .qrCodes]
+        )
+
+        let original = AppSettings(
+            soundFeedback: customSound,
+            historyTabs: customTabs,
+            openTodoInHistoryPanel: true,
+            lastHistoryTab: .todos
+        )
+
+        let encoded = try JSONEncoder().encode(PersistentSettings(settings: original))
+        let roundTripped = try JSONDecoder().decode(PersistentSettings.self, from: encoded).domainSettings
+        expectEqual(roundTripped.soundFeedback, customSound)
+        expectEqual(roundTripped.historyTabs, customTabs)
+        expectEqual(roundTripped.openTodoInHistoryPanel, true)
+        expectEqual(roundTripped.lastHistoryTab, .todos)
+
+        // AppSettingsChange tracks soundFeedback and historyTabs independently without cross-triggering.
+        var soundOnly = original
+        soundOnly.soundFeedback.volume = 0.4
+        let soundChange = AppSettingsChange(previous: original, next: soundOnly)
+        expectTrue(soundChange.soundFeedbackChanged)
+        expectFalse(soundChange.historyTabsChanged)
+
+        var tabsOnly = original
+        tabsOnly.historyTabs = original.historyTabs.settingVisible(.image, false)
+        let tabsChange = AppSettingsChange(previous: original, next: tabsOnly)
+        expectFalse(tabsChange.soundFeedbackChanged)
+        expectTrue(tabsChange.historyTabsChanged)
     }
 }

@@ -348,6 +348,12 @@ public struct AppSettings: Equatable, Sendable {
     public var panelBackdrop: PanelBackdropSettings = .default
     /// 操作音效反馈配置（默认关闭）。
     public var soundFeedback: SoundFeedbackSettings = .default
+    /// 历史面板自定义标签页顺序与显隐配置。
+    public var historyTabs: HistoryTabSettings = .default
+    /// 待办快捷键是否在历史面板内直接打开待办标签页（仅当待办标签页可见时生效）。
+    public var openTodoInHistoryPanel: Bool = false
+    /// 上一次打开历史面板时所在的标签页。
+    public var lastHistoryTab: HistoryFilter? = nil
 
     /// 当前主题的表面不透明度（0 = 主题原样，1 = 完全不透明）。
     public var surfaceSolidity: Double {
@@ -401,6 +407,9 @@ public struct AppSettings: Equatable, Sendable {
         todoPanelPlacement: TodoPanelPlacement = .right,
         panelBackdrop: PanelBackdropSettings = .default,
         soundFeedback: SoundFeedbackSettings = .default,
+        historyTabs: HistoryTabSettings = .default,
+        openTodoInHistoryPanel: Bool = false,
+        lastHistoryTab: HistoryFilter? = nil,
         appearance: AppAppearance? = nil
     ) {
         self.historyLimits = historyLimits ?? ClipboardHistoryLimits(
@@ -443,6 +452,17 @@ public struct AppSettings: Equatable, Sendable {
         self.todoPanelPlacement = todoPanelPlacement
         self.panelBackdrop = panelBackdrop.clamped()
         self.soundFeedback = soundFeedback.clamped()
+        self.historyTabs = historyTabs
+        self.openTodoInHistoryPanel = openTodoInHistoryPanel
+        self.lastHistoryTab = lastHistoryTab
+        normalizeHistoryTabs()
+    }
+
+    public mutating func normalizeHistoryTabs() {
+        historyTabs = historyTabs.normalized()
+        if !historyTabs.containsTodos {
+            openTodoInHistoryPanel = false
+        }
     }
 }
 
@@ -460,6 +480,8 @@ public struct AppSettingsChange: Equatable, Sendable {
     public var panelBackdropChanged = false
     /// 操作音效配置变化时需要同步到 SoundFeedbackManager。
     public var soundFeedbackChanged = false
+    /// 历史面板标签页顺序、显隐或待办快捷键路由配置变化。
+    public var historyTabsChanged = false
     public var appearanceChanged: Bool {
         get { themeChanged }
         set { themeChanged = newValue }
@@ -517,6 +539,9 @@ public struct AppSettingsChange: Equatable, Sendable {
         languageChanged = previous.language != next.language
         panelBackdropChanged = previous.panelBackdrop != next.panelBackdrop
         soundFeedbackChanged = previous.soundFeedback != next.soundFeedback
+        historyTabsChanged =
+            previous.historyTabs != next.historyTabs
+            || previous.openTodoInHistoryPanel != next.openTodoInHistoryPanel
     }
 }
 

@@ -898,6 +898,7 @@ final class PinnedScreenshotWindow: NSPanel {
                 }.value
                 let folder = destination.deletingLastPathComponent().lastPathComponent
                 self?.showHUD(L("已下载到「\(folder)」", "Saved to \(folder)"))
+                SoundFeedbackManager.shared.play(.screenshotComplete)
             } catch {
                 self?.showHUD(L("下载失败", "Download failed"))
             }

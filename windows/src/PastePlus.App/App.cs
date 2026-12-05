@@ -37,6 +37,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
     private const int OcrHotKeyId = 3;
     private const int CollageHotKeyId = 4;
     private const int TodoHotKeyId = 5;
+    private static readonly TimeSpan LastHistoryTabSaveDelay = TimeSpan.FromMilliseconds(750);
     private readonly List<int> _quickActionIds = [];
 
     private static class TrayCommand
@@ -86,6 +87,8 @@ public sealed partial class App : Application, IXamlMetadataProvider
     private bool _startingCapture;
     private bool _shuttingDown;
     private AppSettings? _appliedSettings;
+    private HistoryTab? _lastHistoryTab;
+    private Debouncer? _lastHistoryTabSave;
     private CollageWindow? _collageWindow;
     private readonly List<UtilitiesWindow> _utilities = [];
     private readonly List<Window> _mediaWindows = [];
@@ -130,6 +133,11 @@ public sealed partial class App : Application, IXamlMetadataProvider
         var images = new ImageFileStore(paths.Images);
         _store = HistoryStore.Open(paths.Database, images);
         _settings = new SettingsService(_store);
+        _lastHistoryTab = _settings.Current.LastHistoryTab;
+        _lastHistoryTabSave = new Debouncer(_dispatcher, LastHistoryTabSaveDelay, () =>
+        {
+            if (!_shuttingDown) PersistLastHistoryTab();
+        });
         PastePlus.Core.Localization.AppLocalization.SetPreference(_settings.Current.Language);
         // 与 mac 相同：载入时清掉重复的快捷键（截图优先保留），避免两个功能抢同一组合键。
         var (sanitized, clearedSlots) = HotKeyAssignment.Sanitize(_settings.Current);
@@ -171,7 +179,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
                 else if (id == ScreenshotHotKeyId) await BeginScreenshotAsync();
                 else if (id == OcrHotKeyId) await BeginScreenshotAsync(ocr: true);
                 else if (id == CollageHotKeyId) OpenCollage();
-                else if (id == TodoHotKeyId) OpenUtilities(qr: false);
+                else if (id == TodoHotKeyId) HandleTodoHotKey();
                 else if (id >= 100 && id - 100 < _settings.Current.QuickActions.Count)
                     await RunQuickActionAsync(_settings.Current.QuickActions[id - 100]);
             }
@@ -183,7 +191,8 @@ public sealed partial class App : Application, IXamlMetadataProvider
 
         _tray = Track(new TrayIcon(messageWindow, AppInfo.IconPath, "PastePlus"));
         _notifier = Track(new Notifier(_tray.ShowNotification, ExternalLinks.Open));
-        _trayWindow = new TrayWindow(_history, _settings, _pasteTarget, _store, _clipboard.WriteImageAsync);
+        _trayWindow = new TrayWindow(_history, _settings, _pasteTarget, _store, _clipboard.WriteImageAsync, () => _lastHistoryTab);
+        _trayWindow.TabChanged += (_, tab) => OnHistoryTabChanged(tab);
         _trayWindow.SettingsRequested += (_, _) => OpenSettings();
         _trayWindow.HistoryRequested += (_, _) => _historyWindow.Show();
         _trayWindow.Notice += (_, message) => _notifier.Show("PastePlus", message);
@@ -217,7 +226,18 @@ public sealed partial class App : Application, IXamlMetadataProvider
     /// <summary>历史面板的窗口配置（边框、透明背景）随形态不同，切换形态时重新创建窗口。</summary>
     private void CreateHistoryWindow()
     {
-        _historyWindow = new HistoryWindow(_history, _settings, _pasteTarget, _foreground, _settings.Current.HistoryPanelStyle);
+        _historyWindow = new HistoryWindow(
+            _history,
+            _settings,
+            _pasteTarget,
+            _foreground,
+            _store,
+            _clipboard.WriteImageAsync,
+            text => { _clipboard.WriteText(text); return Task.CompletedTask; },
+            _settings.Current.HistoryPanelStyle,
+            () => _lastHistoryTab);
+        _historyWindow.TabChanged += (_, tab) => OnHistoryTabChanged(tab);
+        _historyWindow.UtilitiesRequested += (_, qr) => OpenUtilities(qr);
         _historyWindow.Notice += (_, message) => _notifier.Show("PastePlus", message);
         _historyWindow.SettingsRequested += (_, _) => OpenSettings();
         _historyWindow.PinRequested += async (_, record) => await PinRecordAsync(record);
@@ -268,6 +288,40 @@ public sealed partial class App : Application, IXamlMetadataProvider
     {
         if (_settings.Current.HistoryPanelStyle == HistoryPanelStyle.Cursor) _trayWindow.ShowAtCursor(_lastExternalTarget);
         else _historyWindow.Show();
+    }
+
+    private void HandleTodoHotKey()
+    {
+        var settings = _settings.Current;
+        var isCursor = settings.HistoryPanelStyle == HistoryPanelStyle.Cursor;
+        var isVisible = isCursor ? _trayWindow.IsPanelVisible : _historyWindow.IsPanelVisible;
+        var currentTab = isCursor ? _trayWindow.CurrentTab : _historyWindow.CurrentTab;
+        switch (TodoShortcutRoutingPolicy.Resolve(settings.OpenTodoInHistoryPanel, settings.HistoryTabs, isVisible, currentTab))
+        {
+            case TodoShortcutAction.ToggleStandaloneTodoPanel:
+                OpenUtilities(qr: false);
+                break;
+            case TodoShortcutAction.ShowHistoryOnTodos:
+                if (isCursor)
+                {
+                    _historyWindow.HideForQuickAction();
+                    _trayWindow.ShowAtCursor(_lastExternalTarget, HistoryTab.Todos);
+                }
+                else
+                {
+                    _trayWindow.Hide();
+                    _historyWindow.Show(HistoryTab.Todos);
+                }
+                break;
+            case TodoShortcutAction.SwitchVisibleHistoryToTodos:
+                if (isCursor) _trayWindow.SelectTab(HistoryTab.Todos);
+                else _historyWindow.SelectTab(HistoryTab.Todos, reload: true, clearSearch: true);
+                break;
+            case TodoShortcutAction.HideHistoryPanel:
+                if (isCursor) _trayWindow.Hide();
+                else _historyWindow.Hide();
+                break;
+        }
     }
 
     private async Task AddToCollageAsync(ClipboardRecord record)
@@ -375,6 +429,15 @@ public sealed partial class App : Application, IXamlMetadataProvider
 
         if (previous is null || styleChanged || settings.HistoryPanelPlacement != previous.HistoryPanelPlacement)
             _historyWindow.ApplyPreferences();
+        if (previous is null || !Equals(settings.HistoryTabs, previous.HistoryTabs))
+        {
+            if (_lastHistoryTab is { } last && !settings.HistoryTabs.IsVisible(last))
+            {
+                OnHistoryTabChanged(settings.HistoryTabs.ResolveTab(last));
+            }
+            _historyWindow.ApplyTabSettings();
+            _trayWindow.ApplyTabSettings();
+        }
         if (previous is null || styleChanged || settings.Theme != previous.Theme || !Equals(settings.ThemeSurfaceSolidity, previous.ThemeSurfaceSolidity))
             ApplyTheme();
         if (previous is not null && languageChanged)
@@ -907,11 +970,36 @@ public sealed partial class App : Application, IXamlMetadataProvider
         return false;
     }
 
+    private void OnHistoryTabChanged(HistoryTab tab)
+    {
+        if (_lastHistoryTab == tab) return;
+        _lastHistoryTab = tab;
+        if (!_shuttingDown) _lastHistoryTabSave?.Restart();
+    }
+
+    private void PersistLastHistoryTab()
+    {
+        try
+        {
+            if (_settings is not null && _lastHistoryTab != _settings.Current.LastHistoryTab)
+            {
+                _settings.Update(s => s with { LastHistoryTab = _lastHistoryTab });
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Error("保存上次历史标签失败", error);
+        }
+    }
+
     private void Shutdown()
     {
         if (_shuttingDown) return;
         _shuttingDown = true;
         Log.Info("PastePlus 退出");
+        _lastHistoryTabSave?.Dispose();
+        _lastHistoryTabSave = null;
+        PersistLastHistoryTab();
         EndScreenshot();
         foreach (var host in _captureHosts) host.Destroy();
         _captureHosts.Clear();

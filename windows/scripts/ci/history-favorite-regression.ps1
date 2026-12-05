@@ -355,7 +355,7 @@ function Run-Panel([string] $style) {
     Step "$style：有收藏夹后快捷键收藏" { Favorite-ViaHotKey 6 $style }
     Step "$style：收藏分类里取消收藏" {
         if ($style -eq 'cursor') {
-            $favTab = Find-Element '^收藏$|^Starred$' -TimeoutMs 2000 -MinWidth 16
+            $favTab = Find-Element '^收藏$|^Favorites$|^Starred$' -TimeoutMs 2000 -MinWidth 16
             if ($null -eq $favTab) { throw '跟随光标面板未找到「收藏」分类标签' }
             $fx, $fy = Center $favTab
             [FavInput]::Click($fx, $fy, $false)

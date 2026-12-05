@@ -7,6 +7,8 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
 using PastePlus.Core.Platform;
@@ -41,6 +43,7 @@ internal sealed class TrayWindow : Window
     private readonly IPasteTarget _pasteTarget;
     private readonly HistoryStore _store;
     private readonly Func<byte[], Task> _copyImage;
+    private readonly Func<HistoryTab?>? _lastHistoryTab;
     private readonly Grid _root = new();
     private readonly Debouncer _searchDelay;
     private readonly List<Control> _items = [];
@@ -54,13 +57,14 @@ internal sealed class TrayWindow : Window
     private readonly Dictionary<Guid, int> _groupColorById = [];
     private Dictionary<Guid, List<Guid>> _membership = [];
     /// <summary>当前列表对应的标签和历史版本：重新打开时都没变就直接复用，不再查询、重建。</summary>
-    private TrayTab? _renderedTab;
+    private HistoryTab? _renderedTab;
     private long _renderedVersion = -1;
     private Guid? _renderedCollectingGroupId;
     private MenuFlyout? _activeMenu;
     private bool _menuOpen;
     private bool _pendingReload;
     private bool _pendingKeepSelection;
+    private bool _suppressSearchChanged;
     private readonly TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs> _activated;
     private readonly TypedEventHandler<AppWindow, AppWindowClosingEventArgs> _closing;
     private Palette _palette = Palette.Paper;
@@ -76,7 +80,7 @@ internal sealed class TrayWindow : Window
     private FolderGridWindow? _folderGrid;
     private Guid? _editingGroupId;
     private IReadOnlyList<Guid> _groupDraftRecordIds = [];
-    private TrayTab _tab;
+    private HistoryTab _tab;
     private WindowHandle _target;
     private int _revision;
     private int _loadedCount;
@@ -91,12 +95,14 @@ internal sealed class TrayWindow : Window
     private DateTimeOffset _openedAt;
     private readonly EventHandler _changed;
 
-    public TrayWindow(HistoryService history, SettingsService settings, IPasteTarget pasteTarget, HistoryStore store, Func<byte[], Task> copyImage)
+    public TrayWindow(HistoryService history, SettingsService settings, IPasteTarget pasteTarget, HistoryStore store, Func<byte[], Task> copyImage, Func<HistoryTab?>? lastHistoryTab = null)
     {
         _history = history;
         _settings = settings;
         _pasteTarget = pasteTarget;
         _store = store; _copyImage = copyImage;
+        _lastHistoryTab = lastHistoryTab;
+        _tab = _settings.Current.HistoryTabs.ResolveTab(_lastHistoryTab?.Invoke());
         Content = _root;
         Title = L("PastePlus 托盘", "PastePlus Tray");
         var presenter = OverlappedPresenter.Create();
@@ -156,6 +162,22 @@ internal sealed class TrayWindow : Window
     public event EventHandler<ClipboardRecord>? TodoRequested;
     public event EventHandler<ClipboardRecord>? QrRequested;
     public event EventHandler<ClipboardRecord>? CollageRequested;
+    public event EventHandler<HistoryTab>? TabChanged;
+
+    public HistoryTab CurrentTab => _tab;
+
+    public bool IsPanelVisible => AppWindow.IsVisible;
+
+    public void ApplyTabSettings()
+    {
+        var resolved = _settings.Current.HistoryTabs.ResolveTab(_tab);
+        var changed = resolved != _tab;
+        _tab = resolved;
+        _renderedTab = null;
+        if (_tabs is not null) RenderTabs();
+        if (changed) TabChanged?.Invoke(this, _tab);
+        if (AppWindow.IsVisible) Reload();
+    }
 
     public void ApplyTheme(AppTheme theme)
     {
@@ -190,12 +212,29 @@ internal sealed class TrayWindow : Window
     }
 
     /// <summary>只打开不切换：启动、重复启动和托盘菜单在「跟随光标」形态下使用。</summary>
-    public void ShowAtCursor(WindowHandle lastExternalTarget)
+    public void ShowAtCursor(WindowHandle lastExternalTarget, HistoryTab? targetTab = null)
     {
-        if (!AppWindow.IsVisible) Open(lastExternalTarget, atCursor: true);
+        if (!AppWindow.IsVisible)
+        {
+            Open(lastExternalTarget, atCursor: true, targetTab);
+            return;
+        }
+        var tabs = _settings.Current.HistoryTabs;
+        if (targetTab is { } requested && tabs.IsVisible(requested))
+        {
+            SetSearchTextSilently("");
+            SelectTab(requested);
+            return;
+        }
+        var resolved = tabs.ResolveTab(_lastHistoryTab?.Invoke() ?? _tab);
+        if (resolved != _tab)
+        {
+            SetSearchTextSilently("");
+            SelectTab(resolved);
+        }
     }
 
-    private void Open(WindowHandle lastExternalTarget, bool atCursor)
+    private void Open(WindowHandle lastExternalTarget, bool atCursor, HistoryTab? targetTab = null)
     {
         _target = _pasteTarget.CaptureForeground();
         if (_target.IsEmpty) _target = lastExternalTarget;
@@ -203,7 +242,13 @@ internal sealed class TrayWindow : Window
         _folderGrid?.ClosePopup(refocusParent: false);
         CloseGroupEditor(refocus: false);
         CloseDeleteConfirmation(refocus: false);
-        _search.Text = "";
+        var tabs = _settings.Current.HistoryTabs;
+        var previousTab = _tab;
+        _tab = targetTab is { } requested && tabs.IsVisible(requested)
+            ? requested
+            : tabs.ResolveTab(_lastHistoryTab?.Invoke() ?? _tab);
+        if (_tab != previousTab) TabChanged?.Invoke(this, _tab);
+        SetSearchTextSilently("");
         _selected = 0;
         _showSelection = atCursor;
         var (cursorX, cursorY) = WindowHelper.CursorPosition();
@@ -232,6 +277,7 @@ internal sealed class TrayWindow : Window
     public void Hide()
     {
         _revision++;
+        _searchDelay.Stop();
         CloseActiveMenu();
         _pendingReload = false;
         _pendingKeepSelection = false;
@@ -297,7 +343,7 @@ internal sealed class TrayWindow : Window
         _scroller.ViewChanged += (_, _) => LoadMoreIfNeeded();
         Grid.SetRow(_scroller, 3);
         _root.Children.Add(_scroller);
-        _search.Text = text;
+        SetSearchTextSilently(text);
     }
 
     /// <summary>胶囊搜索框，外观同历史面板：放大镜 + 无边框输入框，聚焦时描边变成强调色。</summary>
@@ -323,6 +369,7 @@ internal sealed class TrayWindow : Window
         }
         _search.TextChanged += (_, _) =>
         {
+            if (_suppressSearchChanged) return;
             if (_search.Text.Length > 0) _showSelection = true;
             _searchDelay.Restart();
         };
@@ -355,9 +402,12 @@ internal sealed class TrayWindow : Window
     private void RenderTabs()
     {
         _tabs.Children.Clear();
-        foreach (var tab in Enum.GetValues<TrayTab>())
+        var visible = _settings.Current.HistoryTabs.VisibleTabs;
+        for (var i = 0; i < visible.Count; i++)
         {
-            var pill = new FilterPill(_palette, tab.Title(), _palette.Accent, () => SwitchTab(tab), compact: true);
+            var tab = visible[i];
+            var pill = new FilterPill(_palette, tab.Title(), _palette.Accent, () => SelectTab(tab), compact: true);
+            ToolTipService.SetToolTip(pill.Element, L($"{tab.Title()}（Ctrl+{i + 1}）", $"{tab.Title()} (Ctrl+{i + 1})"));
             pill.SetSelected(_tab == tab);
             // 系统字体放大时标签可能放不下，切换后把选中的标签滚进视野。
             if (_tab == tab) pill.Element.Loaded += (_, _) => pill.Element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
@@ -369,19 +419,36 @@ internal sealed class TrayWindow : Window
         _search.PlaceholderText = L($"搜索{_tab.Title()}", $"Search {_tab.Title()}");
     }
 
-    private void SwitchTab(TrayTab tab)
+    private void SetSearchTextSilently(string text)
     {
+        _searchDelay.Stop();
+        _suppressSearchChanged = true;
+        try
+        {
+            _search.Text = text;
+        }
+        finally
+        {
+            _suppressSearchChanged = false;
+        }
+    }
+
+    public void SelectTab(HistoryTab tab)
+    {
+        if (!_settings.Current.HistoryTabs.IsVisible(tab)) return;
         _folderGrid?.ClosePopup(refocusParent: false);
+        var changed = _tab != tab;
         _tab = tab;
         _selected = 0;
+        if (changed) TabChanged?.Invoke(this, _tab);
         Reload();
     }
 
-    private void SwitchTab(int delta) => SwitchTab((TrayTab)(((int)_tab + delta + 5) % 5));
+    private void SwitchTab(int delta) => SelectTab(_settings.Current.HistoryTabs.AdvanceTab(_tab, delta));
 
     // ───────────── 数据 ─────────────
 
-    private HistoryQuery CurrentQuery(int offset) => _tab.Query() with { Text = _search.Text, Offset = offset };
+    private HistoryQuery CurrentQuery(int offset) => _tab.ToTrayQuery(_search.Text, offset);
 
     private async void Reload(bool keepSelection = false)
     {
@@ -410,7 +477,7 @@ internal sealed class TrayWindow : Window
         try
         {
             // 查询条件要在界面线程读好：后台线程读搜索框会抛 RPC_E_WRONG_THREAD（0x8001010E）。
-            HistoryQuery? query = _tab is TrayTab.Todos or TrayTab.QrCodes ? null : CurrentQuery(0);
+            HistoryQuery? query = _tab.ShowsHistoryRecords() ? CurrentQuery(0) : null;
             var data = await Task.Run(() => (
                 Groups: _history.Groups(),
                 Membership: _history.GroupMembershipIndex(),
@@ -432,7 +499,7 @@ internal sealed class TrayWindow : Window
             UpdateCollectingBanner();
             _folderGrid?.Reload();
 
-            if (_tab is TrayTab.Todos or TrayTab.QrCodes)
+            if (!_tab.ShowsHistoryRecords())
             {
                 RenderUtilities();
                 UpdateSelection();
@@ -446,13 +513,13 @@ internal sealed class TrayWindow : Window
                 _renderedCollectingGroupId = _history.CollectingGroupId;
             }
 
-            var folders = _tab == TrayTab.Favorites ? FavoriteFolderPresentation.FilterGroups(_groups, _search.Text) : [];
+            var folders = _tab == HistoryTab.Favorites ? FavoriteFolderPresentation.FilterGroups(_groups, _search.Text) : [];
             if (page.Records.Count == 0 && folders.Count == 0)
             {
                 var searching = _search.Text.Length > 0;
                 _list.Children.Add(Label(searching
                     ? L($"没有匹配的{_tab.Title()}", $"No matching {_tab.Title().ToLowerInvariant()}")
-                    : _tab == TrayTab.Favorites
+                    : _tab == HistoryTab.Favorites
                         ? L("暂无收藏，请在历史面板中收藏记录", "No starred items yet. Star items in the history panel.")
                         : L("暂无记录，复制内容后会显示在这里", "No items yet. Copied items will appear here."), 12, _palette.TextMuted));
                 return;
@@ -532,7 +599,7 @@ internal sealed class TrayWindow : Window
         {
             // 粘贴会把记录移到最前，翻页期间顺序变化可能带来重复，按 ID 去重。
             if (!_loadedIds.Add(record.Id)) continue;
-            if (_tab == TrayTab.Images)
+            if (_tab == HistoryTab.Image)
             {
                 var card = new HistoryCard(record, _history.ImageFilePath(record), now, _palette, scale: Math.Max(0.5, WindowHelper.ScaleFor(Hwnd)));
                 card.Element.Width = card.Element.Height = 164;
@@ -554,6 +621,48 @@ internal sealed class TrayWindow : Window
                     host.Children.Add(dots);
                 }
                 _imageRow.Children.Add(RecordButton(record, host));
+            }
+            else if (record.Kind == ClipboardKind.Image)
+            {
+                var scale = Math.Max(0.5, WindowHelper.ScaleFor(Hwnd));
+                var imagePath = _history.ImageFilePath(record);
+                UIElement thumbVisual = imagePath is not null && File.Exists(imagePath)
+                    ? new Image
+                    {
+                        Source = new BitmapImage { DecodePixelWidth = (int)Math.Ceiling(36 * scale), UriSource = FileUri(imagePath) },
+                        Stretch = Stretch.UniformToFill,
+                    }
+                    : Glyph(Icons.Image, 14, _palette.TextDim);
+                var thumb = new Border
+                {
+                    Width = 36,
+                    Height = 36,
+                    CornerRadius = new CornerRadius(Math.Min(6, _palette.ControlCorner)),
+                    Background = Palette.Brush(_palette.BgElevated),
+                    Child = thumbVisual,
+                };
+                var textStack = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+                var titleText = string.IsNullOrWhiteSpace(record.Preview) ? RecordLabels.KindTitle(record) : record.Preview;
+                textStack.Children.Add(Label(titleText, 12.5, _palette.TextPrimary, FontWeights.Medium));
+                var detail = Label($"{RecordLabels.Source(record)} · {TimeLabel.Format(record.CreatedAt, now)}", 10, _palette.TextMuted);
+                _timeLabels.Add((detail, record));
+                textStack.Children.Add(detail);
+
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                Grid.SetColumn(textStack, 1);
+                row.Children.Add(thumb);
+                row.Children.Add(textStack);
+                var colors = ColorIndexesFor(record.Id);
+                if (colors.Length > 0)
+                {
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var dots = BuildFolderDots(colors, _palette);
+                    Grid.SetColumn(dots, 2);
+                    row.Children.Add(dots);
+                }
+                _list.Children.Add(RecordButton(record, row));
             }
             else
             {
@@ -598,11 +707,11 @@ internal sealed class TrayWindow : Window
     private void RenderUtilities()
     {
         var open = new Button { Content = SingleLineContent(L("打开完整工作区", "Open Panel")) };
-        open.Click += (_, _) => { Hide(); UtilitiesRequested?.Invoke(this, _tab == TrayTab.QrCodes); };
+        open.Click += (_, _) => { Hide(); UtilitiesRequested?.Invoke(this, _tab == HistoryTab.QrCodes); };
         _list.Children.Add(open);
         var needle = SearchText.Normalize(_search.Text);
         bool Matches(string value) => needle.Length == 0 || SearchText.Matches(needle, SearchText.Normalize(value));
-        if (_tab == TrayTab.Todos)
+        if (_tab == HistoryTab.Todos)
         {
             var input = new TextBox { PlaceholderText = L("新增待办，Enter 保存", "New todo, press Enter to save") };
             input.KeyDown += (_, args) =>
@@ -693,7 +802,7 @@ internal sealed class TrayWindow : Window
 
     private Button RecordButton(ClipboardRecord record, UIElement content)
     {
-        var button = ItemButton(content, padding: _tab == TrayTab.Images ? 0 : 10, cornerRadius: _tab == TrayTab.Images ? _palette.CardCorner : _palette.ControlCorner);
+        var button = ItemButton(content, padding: _tab == HistoryTab.Image ? 0 : 10, cornerRadius: _tab == HistoryTab.Image ? _palette.CardCorner : _palette.ControlCorner);
         AutomationProperties.SetName(button, record.Preview.Length > 120 ? record.Preview[..120] : record.Preview);
         button.Click += async (_, _) => await PasteAsync(record);
         button.ContextRequested += (_, args) => ShowContextMenu(button, args, items => PopulateRecordMenuItems(items, record, button));
@@ -862,7 +971,7 @@ internal sealed class TrayWindow : Window
     }
 
     /// <summary>图片是两列网格，上下键按行移动。</summary>
-    private int VerticalStep => _tab == TrayTab.Images ? ImageColumns : 1;
+    private int VerticalStep => _tab == HistoryTab.Image ? ImageColumns : 1;
 
     private void MoveSelection(int delta)
     {
@@ -940,6 +1049,13 @@ internal sealed class TrayWindow : Window
                 SwitchTab(IsDown(VirtualKey.Shift) ? -1 : 1);
                 if (!ReferenceEquals(focused, _search)) _search.Focus(FocusState.Keyboard);
                 break;
+            case >= VirtualKey.Number1 and <= VirtualKey.Number7 when ctrl:
+                if (_settings.Current.HistoryTabs.TabAtShortcutNumber((int)(args.Key - VirtualKey.Number1) + 1) is { } shortcutTab)
+                {
+                    SelectTab(shortcutTab);
+                    if (!ReferenceEquals(focused, _search)) _search.Focus(FocusState.Keyboard);
+                }
+                break;
             case VirtualKey.F when ctrl:
                 _search.Focus(FocusState.Keyboard);
                 _search.SelectAll();
@@ -953,7 +1069,7 @@ internal sealed class TrayWindow : Window
             case VirtualKey.Left or VirtualKey.Right:
                 // 输入框有文字时左右键留给输入框移动光标。
                 if (editing is { Text.Length: > 0 }) return;
-                if (_tab == TrayTab.Images) MoveSelection(args.Key == VirtualKey.Right ? 1 : -1);
+                if (_tab == HistoryTab.Image) MoveSelection(args.Key == VirtualKey.Right ? 1 : -1);
                 else SwitchTab(args.Key == VirtualKey.Right ? 1 : -1);
                 break;
             case VirtualKey.Enter:
@@ -976,9 +1092,11 @@ internal sealed class TrayWindow : Window
     /// <summary>当前标签对应的删除范围；待办和二维码不提供批量删除。</summary>
     private (HistoryFilter Filter, bool Favorites)? DeleteScope => _tab switch
     {
-        TrayTab.Favorites => (HistoryFilter.All, true),
-        TrayTab.Text => (HistoryFilter.TextAndLink, false),
-        TrayTab.Images => (HistoryFilter.Image, false),
+        HistoryTab.All => (HistoryFilter.All, false),
+        HistoryTab.Favorites => (HistoryFilter.All, true),
+        HistoryTab.Text => (HistoryFilter.Text, false),
+        HistoryTab.Link => (HistoryFilter.Link, false),
+        HistoryTab.Image => (HistoryFilter.Image, false),
         _ => null,
     };
 

@@ -17,15 +17,29 @@ public struct MenuBarPresentation: Equatable, Sendable {
 
 /// Primary tabs in the status-item dropdown panel.
 public enum MenuBarDropdownTab: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case all
     case favorites
     case text
+    case link
     case images
     case todos
     case qrCodes
 
     public var id: String { rawValue }
 
-    public static let `default`: MenuBarDropdownTab = .favorites
+    public static let `default`: MenuBarDropdownTab = .all
+
+    public var historyFilter: HistoryFilter {
+        switch self {
+        case .all: .all
+        case .favorites: .favorites
+        case .text: .text
+        case .link: .link
+        case .images: .image
+        case .todos: .todos
+        case .qrCodes: .qrCodes
+        }
+    }
 
     /// Tab / Shift+Tab 循环切换分类，首尾相接。
     public func advanced(by offset: Int) -> MenuBarDropdownTab {
@@ -36,23 +50,11 @@ public enum MenuBarDropdownTab: String, CaseIterable, Identifiable, Equatable, S
     }
 
     public var title: String {
-        switch self {
-        case .favorites: L("收藏", "Starred")
-        case .text: L("文本", "Text")
-        case .images: L("图片", "Images")
-        case .todos: L("待办", "Todos")
-        case .qrCodes: L("二维码", "QR")
-        }
+        historyFilter.title
     }
 
     public var systemImage: String {
-        switch self {
-        case .favorites: "star"
-        case .text: "text.alignleft"
-        case .images: "photo"
-        case .todos: "checklist"
-        case .qrCodes: "qrcode"
-        }
+        historyFilter.systemImage
     }
 }
 

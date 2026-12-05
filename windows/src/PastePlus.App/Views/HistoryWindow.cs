@@ -11,8 +11,10 @@ using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
 using PastePlus.Core.Platform;
 using PastePlus.Core.Presentation;
+using PastePlus.Core.Search;
 using PastePlus.Core.Services;
 using PastePlus.Core.Settings;
+using PastePlus.Core.Storage;
 using PastePlus.Native.Windowing;
 using Windows.Foundation;
 using Windows.Graphics;
@@ -44,20 +46,14 @@ public sealed partial class HistoryWindow : Window
     private static readonly TimeSpan SlideOut = TimeSpan.FromMilliseconds(125);
     private static readonly TimeSpan BannerDuration = TimeSpan.FromSeconds(4);
 
-    private static (string Title, HistoryFilter Filter)[] Filters =>
-    [
-        (L("全部", "All"), HistoryFilter.All),
-        (L("文本", "Text"), HistoryFilter.Text),
-        (L("链接", "Links"), HistoryFilter.Link),
-        (L("图片", "Images"), HistoryFilter.Image),
-        (L("收藏", "Starred"), HistoryFilter.All),
-        (L("文件", "Files"), HistoryFilter.File),
-    ];
-
     private readonly HistoryService _history;
     private readonly SettingsService _settings;
     private readonly IPasteTarget _pasteTarget;
     private readonly ForegroundWatcher _foreground;
+    private readonly HistoryStore _store;
+    private readonly Func<byte[], Task> _copyImage;
+    private readonly Func<string, Task> _writeText;
+    private readonly Func<HistoryTab?>? _lastHistoryTab;
     private readonly EventHandler _foregroundChanged;
     private bool _trackingTarget;
     private readonly Grid _root = new();
@@ -82,7 +78,9 @@ public sealed partial class HistoryWindow : Window
     private TypedEventHandler<AppWindow, AppWindowClosingEventArgs>? _closing;
     private TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs>? _activated;
     private double _scale = 1;
-    private readonly List<FilterPill> _filterPills = [];
+    private readonly List<(HistoryTab Tab, FilterPill Pill)> _filterPills = [];
+    private StackPanel _filtersHost = null!;
+    private Border _deleteToolbarButton = null!;
     private Palette _palette = Palette.Paper;
     private TextBox _search = null!;
     private Border _searchPill = null!;
@@ -92,7 +90,7 @@ public sealed partial class HistoryWindow : Window
     private Grid _body = null!;
     private Border? _empty;
     private Border? _banner;
-    private int _filterIndex;
+    private HistoryTab _selectedTab;
     private int _selected = -1;
     private bool _hasMore;
     private bool _loadingMore;
@@ -103,14 +101,28 @@ public sealed partial class HistoryWindow : Window
     private bool _destroying;
     private readonly EventHandler _historyChanged;
 
-    public HistoryWindow(HistoryService history, SettingsService settings, IPasteTarget pasteTarget, ForegroundWatcher foreground, HistoryPanelStyle style)
+    public HistoryWindow(
+        HistoryService history,
+        SettingsService settings,
+        IPasteTarget pasteTarget,
+        ForegroundWatcher foreground,
+        HistoryStore store,
+        Func<byte[], Task> copyImage,
+        Func<string, Task> writeText,
+        HistoryPanelStyle style,
+        Func<HistoryTab?>? lastHistoryTab = null)
     {
         _history = history;
         _settings = settings;
         _pasteTarget = pasteTarget;
         _foreground = foreground;
+        _store = store;
+        _copyImage = copyImage;
+        _writeText = writeText;
+        _lastHistoryTab = lastHistoryTab;
         Style = style;
         _clothesline = style == HistoryPanelStyle.Clothesline;
+        _selectedTab = _settings.Current.HistoryTabs.ResolveTab(_lastHistoryTab?.Invoke());
         _slide = new WindowSlide(AppWindow, DispatcherQueue);
         _searchDelay = new Debouncer(DispatcherQueue, TimeSpan.FromMilliseconds(120), () => Reload());
         _bannerTimer = new UiTimer(DispatcherQueue, BannerDuration, HideBanner);
@@ -144,8 +156,33 @@ public sealed partial class HistoryWindow : Window
     public event EventHandler<ClipboardRecord>? TodoRequested;
     public event EventHandler<ClipboardRecord>? QrRequested;
     public event EventHandler<ClipboardRecord>? CollageRequested;
+    public event EventHandler<HistoryTab>? TabChanged;
+    public event EventHandler<bool>? UtilitiesRequested;
 
     public HistoryPanelStyle Style { get; }
+
+    public HistoryTab CurrentTab => _selectedTab;
+
+    public bool IsPanelVisible => AppWindow.IsVisible && !_hiding;
+
+    public void ApplyTabSettings()
+    {
+        var tabs = _settings.Current.HistoryTabs;
+        var resolved = tabs.ResolveTab(_selectedTab);
+        var changed = resolved != _selectedTab;
+        _selectedTab = resolved;
+        if (_filtersHost is not null) PopulateFilterPills();
+        if (!_selectedTab.ShowsHistoryRecords())
+        {
+            CloseDeleteConfirmation(refocus: false);
+            ExitMultiSelect(refreshCards: true);
+        }
+        _renderedQuery = null;
+        UpdateCollapsedFilterChip();
+        UpdateToolbarActionStates();
+        if (changed) TabChanged?.Invoke(this, _selectedTab);
+        if (AppWindow.IsVisible && !_hiding) Reload(keepSelection: true, preserveScroll: _clothesline);
+    }
 
     /// <summary>快速操作在面板打开时沿用面板的外部粘贴目标。</summary>
     public WindowHandle QuickActionTarget => AppWindow.IsVisible ? PasteTargetWindow : _pasteTarget.CaptureForeground();
@@ -271,7 +308,7 @@ public sealed partial class HistoryWindow : Window
         else Show();
     }
 
-    public void Show()
+    public void Show(HistoryTab? targetTab = null)
     {
         var started = System.Diagnostics.Stopwatch.StartNew();
         // 先记下当前前台窗口，粘贴时要切回去。
@@ -283,11 +320,25 @@ public sealed partial class HistoryWindow : Window
         CloseGroupEditor(refocus: false);
         CloseDeleteConfirmation(refocus: false);
         ExitMultiSelect(refreshCards: true);
-        if (!_clothesline)
+        var tabs = _settings.Current.HistoryTabs;
+        var previousTab = _selectedTab;
+        var switchedTab = false;
+        if (targetTab is { } requested && tabs.IsVisible(requested))
         {
+            _selectedTab = requested;
             SetSearchTextSilently("");
-            SelectFilter(0, reload: false);
+            switchedTab = _selectedTab != previousTab;
         }
+        else
+        {
+            _selectedTab = tabs.ResolveTab(_lastHistoryTab?.Invoke() ?? _selectedTab);
+            switchedTab = _selectedTab != previousTab;
+            if (!_clothesline || switchedTab) SetSearchTextSilently("");
+        }
+        SyncFilterPills();
+        UpdateCollapsedFilterChip();
+        UpdateToolbarActionStates();
+        if (_selectedTab != previousTab) TabChanged?.Invoke(this, _selectedTab);
         HideBanner();
         _slide.Stop(); // 正在滑出时再次呼出：停下来，直接回到展开位置
         _hiding = false;
@@ -302,7 +353,8 @@ public sealed partial class HistoryWindow : Window
             Log.Info($"晾衣架显示：{WindowHelper.DescribeStyle(Hwnd)}");
         }
         FocusInput();
-        Reload(keepSelection: _clothesline, preserveScroll: _clothesline);
+        var keepView = _clothesline && !switchedTab;
+        Reload(keepSelection: keepView, preserveScroll: keepView);
         if (!wasVisible)
         {
             _slide.Run(HiddenPosition, new PointInt32(_frame.X, _frame.Y), SlideIn);
@@ -478,8 +530,9 @@ public sealed partial class HistoryWindow : Window
         }
 
         SetSearchTextSilently(text);
-        _filterPills[_filterIndex].SetSelected(true);
+        SyncFilterPills();
         UpdateCollapsedFilterChip();
+        UpdateToolbarActionStates();
         _searchFocused = false;
         _items.Clear();
         _loadedRecordCount = 0;
@@ -534,7 +587,7 @@ public sealed partial class HistoryWindow : Window
         AutomationProperties.SetName(_folderToolbarButton, L("收藏到收藏夹", "Add to Folder"));
         _multiSelectToolbarButton = IconButton(_palette, Icons.MultiSelect, L("多选（Ctrl 或 Shift 点击卡片也可以）", "Multi-Select (or Ctrl/Shift-click cards)"), EnterMultiSelect);
         AutomationProperties.SetName(_multiSelectToolbarButton, L("多选", "Multi-Select"));
-        var delete = IconButton(_palette, Icons.Delete, L("删除当前分类的记录", "Delete Items in Current Filter"), ShowDeleteConfirmation);
+        _deleteToolbarButton = IconButton(_palette, Icons.Delete, L("删除当前分类的记录", "Delete Items in Current Filter"), ShowDeleteConfirmation);
         var settings = IconButton(_palette, Icons.Settings, L("打开设置", "Open Settings"), OpenSettings);
         var close = IconButton(_palette, Icons.Close, L("关闭复制面板（Esc）", "Close History Panel (Esc)"), Hide);
 
@@ -546,7 +599,7 @@ public sealed partial class HistoryWindow : Window
             _standardHeader.Children.Add(element);
         }
         column = 4;
-        foreach (var element in new FrameworkElement[] { _collectingHost, countChip, _folderToolbarButton, _multiSelectToolbarButton, delete, settings, close })
+        foreach (var element in new FrameworkElement[] { _collectingHost, countChip, _folderToolbarButton, _multiSelectToolbarButton, _deleteToolbarButton, settings, close })
         {
             element.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(element, column++);
@@ -560,32 +613,48 @@ public sealed partial class HistoryWindow : Window
         return host;
     }
 
-    private Color FilterTint(int index) => index switch
+    private Color TabTint(HistoryTab tab) => tab switch
     {
-        0 => _palette.Accent,
-        1 => _palette.KindText,
-        2 => _palette.KindLink,
-        3 => _palette.KindImage,
-        4 => _palette.Warning,
-        5 => _palette.AccentSecondary,
+        HistoryTab.All => _palette.Accent,
+        HistoryTab.Favorites => _palette.Warning,
+        HistoryTab.Text => _palette.KindText,
+        HistoryTab.Link => _palette.KindLink,
+        HistoryTab.Image => _palette.KindImage,
+        HistoryTab.Todos => _palette.Success,
+        HistoryTab.QrCodes => _palette.QrTint,
         _ => _palette.Accent,
     };
 
-    /// <summary>筛选胶囊：全部 / 文本 / 链接 / 图片 / 收藏 / 文件，前面是彩色圆点。</summary>
+    /// <summary>筛选胶囊：按设置的标签顺序与显隐动态生成。</summary>
     private StackPanel BuildFilters(double spacing)
     {
-        var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center };
+        _filtersHost = new StackPanel { Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center };
+        PopulateFilterPills();
+        return _filtersHost;
+    }
+
+    private void PopulateFilterPills()
+    {
+        _filtersHost.Children.Clear();
         _filterPills.Clear();
-        // 与 Filters 一一对应：全部 / 文本 / 链接 / 图片 / 收藏 / 文件。
-        for (var i = 0; i < Filters.Length; i++)
+        var visible = _settings.Current.HistoryTabs.VisibleTabs;
+        for (var i = 0; i < visible.Count; i++)
         {
-            var index = i;
-            var pill = new FilterPill(_palette, Filters[i].Title, FilterTint(i), () => SelectFilter(index, reload: true));
-            ToolTipService.SetToolTip(pill.Element, L($"{Filters[i].Title}（Ctrl+{i + 1}）", $"{Filters[i].Title} (Ctrl+{i + 1})"));
-            _filterPills.Add(pill);
-            filters.Children.Add(pill.Element);
+            var tab = visible[i];
+            var pill = new FilterPill(_palette, tab.Title(), TabTint(tab), () => SelectTab(tab, reload: true));
+            ToolTipService.SetToolTip(pill.Element, L($"{tab.Title()}（Ctrl+{i + 1}）", $"{tab.Title()} (Ctrl+{i + 1})"));
+            pill.SetSelected(tab == _selectedTab);
+            _filterPills.Add((tab, pill));
+            _filtersHost.Children.Add(pill.Element);
         }
-        return filters;
+    }
+
+    private void SyncFilterPills()
+    {
+        foreach (var (tab, pill) in _filterPills)
+        {
+            pill.SetSelected(tab == _selectedTab);
+        }
     }
 
     /// <summary>历史面板浮在最上层，先收起再打开设置窗口，避免挡住设置（与 mac 版一致）。</summary>
@@ -693,6 +762,15 @@ public sealed partial class HistoryWindow : Window
     /// <summary>当前筛选没有记录时的提示卡片，样式与普通卡片一致。</summary>
     private Border BuildEmptyState(bool searching)
     {
+        var glyph = searching
+            ? Icons.Search
+            : _selectedTab switch
+            {
+                HistoryTab.Todos => Icons.Check,
+                HistoryTab.QrCodes => Icons.Link,
+                HistoryTab.Favorites => Icons.Favorite,
+                _ => Icons.History,
+            };
         var badge = new Border
         {
             Width = 44,
@@ -702,18 +780,33 @@ public sealed partial class HistoryWindow : Window
             BorderBrush = Palette.Brush(_palette.Accent, 0.28),
             BorderThickness = new Thickness(0.8),
             HorizontalAlignment = HorizontalAlignment.Left,
-            Child = Glyph(searching ? Icons.Search : Icons.History, 20, _palette.Accent),
+            Child = Glyph(glyph, 20, _palette.Accent),
         };
         var titleText = searching
-            ? L("没有匹配记录", "No matching items")
-            : IsFavoritesFilter ? L("还没有收藏", "No starred items yet") : L("当前筛选没有记录", "No items in this filter");
+            ? _selectedTab switch
+            {
+                HistoryTab.Todos => L("没有匹配的待办", "No matching todos"),
+                HistoryTab.QrCodes => L("没有匹配的二维码", "No matching QR codes"),
+                _ => L("没有匹配记录", "No matching items"),
+            }
+            : _selectedTab switch
+            {
+                HistoryTab.Todos => L("还没有待办", "No todos yet"),
+                HistoryTab.QrCodes => L("还没有二维码", "No QR codes yet"),
+                HistoryTab.Favorites => L("还没有收藏", "No starred items yet"),
+                _ => L("当前筛选没有记录", "No items in this filter"),
+            };
         var detailText = searching
             ? L("清空搜索或切换内容类型再试。", "Clear your search or switch filter.")
-            : IsFavoritesFilter
-            ? L("按 Ctrl+D 或在右键菜单收藏；「收藏到」可以放进收藏夹。", "Press Ctrl+D or right-click to star; use Add to Folder to organize.")
-            : _clothesline
-                ? L("复制新的内容后会挂到这里。", "Newly copied items will hang here.")
-                : L("复制新的内容后会显示在这里。", "Newly copied items will appear here.");
+            : _selectedTab switch
+            {
+                HistoryTab.Todos => L("按 Ctrl+N 或在右键菜单将文本转为待办，也可以在待办面板中新建。", "Press Ctrl+N or right-click text to convert to a todo, or create one in the Todos panel."),
+                HistoryTab.QrCodes => L("在右键菜单将文本或链接生成二维码，也可以在二维码面板中创建。", "Right-click text or links to generate a QR code, or create one in the QR panel."),
+                HistoryTab.Favorites => L("按 Ctrl+D 或在右键菜单收藏；「收藏到」可以放进收藏夹。", "Press Ctrl+D or right-click to star; use Add to Folder to organize."),
+                _ => _clothesline
+                    ? L("复制新的内容后会挂到这里。", "Newly copied items will hang here.")
+                    : L("复制新的内容后会显示在这里。", "Newly copied items will appear here."),
+            };
         var title = Label(titleText, 14, _palette.TextPrimary, FontWeights.SemiBold);
         var detail = Label(detailText, 11, _palette.TextMuted, FontWeights.Medium);
         var content = new StackPanel { Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
@@ -792,7 +885,7 @@ public sealed partial class HistoryWindow : Window
     // ───────────── 数据 ─────────────
 
     private HistoryQuery CurrentQuery(int offset = 0, int limit = PageSize) =>
-        new(_search.Text, Filters[_filterIndex].Filter, FavoritesOnly: IsFavoritesFilter, Offset: offset, Limit: limit,
+        new(_search.Text, _selectedTab.QueryFilter(), FavoritesOnly: IsFavoritesFilter, Offset: offset, Limit: limit,
             ExcludingFolderMembers: IsFavoritesFilter && string.IsNullOrWhiteSpace(_search.Text));
 
     private void SetSearchTextSilently(string text)
@@ -809,20 +902,29 @@ public sealed partial class HistoryWindow : Window
         }
     }
 
-    private void SelectFilter(int index, bool reload)
+    public void SelectTab(HistoryTab tab, bool reload = true, bool clearSearch = false)
     {
+        if (!_settings.Current.HistoryTabs.IsVisible(tab)) return;
         _folderGrid?.ClosePopup(refocusParent: false);
-        _filterPills[_filterIndex].SetSelected(false);
-        _filterIndex = (index % Filters.Length + Filters.Length) % Filters.Length;
-        _filterPills[_filterIndex].SetSelected(true);
+        if (clearSearch) SetSearchTextSilently("");
+        if (!tab.ShowsHistoryRecords())
+        {
+            CloseDeleteConfirmation(refocus: false);
+            ExitMultiSelect(refreshCards: true);
+        }
+        var changed = _selectedTab != tab;
+        _selectedTab = tab;
+        SyncFilterPills();
         UpdateCollapsedFilterChip();
+        UpdateToolbarActionStates();
+        if (changed) TabChanged?.Invoke(this, _selectedTab);
         if (reload) Reload();
     }
 
     private void ResetToLatest()
     {
         SetSearchTextSilently("");
-        SelectFilter(0, reload: true);
+        SelectTab(_settings.Current.HistoryTabs.DefaultReturnTab, reload: true);
     }
 
     /// <summary>重新查询。搜索在后台线程执行，新的查询会取消上一次。</summary>
@@ -840,6 +942,11 @@ public sealed partial class HistoryWindow : Window
         _pendingKeepSelection = false;
         _pendingPreserveScroll = false;
         _query?.Cancel();
+        if (!_selectedTab.ShowsHistoryRecords())
+        {
+            await ReloadUtilityTabAsync(keepSelection, preserveScroll);
+            return;
+        }
         var query = CurrentQuery(limit: keepSelection ? Math.Max(PageSize, _loadedRecordCount) : PageSize);
         if (IsRendered(query))
         {
@@ -946,9 +1053,161 @@ public sealed partial class HistoryWindow : Window
         }
     }
 
+    private async Task ReloadUtilityTabAsync(bool keepSelection, bool preserveScroll)
+    {
+        var tab = _selectedTab;
+        var searchText = _search.Text;
+        var needle = SearchText.Normalize(searchText);
+        var cancellation = _query = new CancellationTokenSource();
+        var token = cancellation.Token;
+        try
+        {
+            IReadOnlyList<TodoRecord>? todos = null;
+            IReadOnlyList<(QrRecord Qr, string ImageFilePath, bool HasImage)>? qrCodes = null;
+            if (tab == HistoryTab.Todos)
+            {
+                todos = await Task.Run(() => _store.Todos(), token);
+            }
+            else
+            {
+                qrCodes = await Task.Run(() =>
+                {
+                    var items = _store.QrCodes();
+                    var result = new List<(QrRecord Qr, string ImageFilePath, bool HasImage)>(items.Count);
+                    foreach (var qr in items)
+                    {
+                        if (needle.Length > 0 && !SearchText.Matches(needle, SearchText.Normalize(qr.Content)))
+                            continue;
+                        var imagePath = QrCard.ResolveImageFilePath(qr);
+                        result.Add((qr, imagePath, File.Exists(imagePath)));
+                    }
+                    return (IReadOnlyList<(QrRecord Qr, string ImageFilePath, bool HasImage)>)result;
+                }, token);
+            }
+            if (_destroying || token.IsCancellationRequested || tab != _selectedTab) return;
+            if (_contextMenuOpen || _toolbarMenuOpen || IsDragging)
+            {
+                _pendingReload = true;
+                _pendingKeepSelection |= keepSelection;
+                _pendingPreserveScroll |= preserveScroll;
+                return;
+            }
+
+            var currentOffset = _pendingScrollOffset ?? _scroller.HorizontalOffset;
+            var savedOffset = preserveScroll ? currentOffset : 0;
+            var effectiveKeepSelection = keepSelection
+                && (!_clothesline || ClotheslineReopenPolicy.ShouldKeepSelection(_selected, currentOffset));
+            var previous = effectiveKeepSelection ? SelectedItem?.Id : null;
+            var gen = ++_reloadGeneration;
+            if (_selected >= 0 && _selected < _items.Count) SetCardSelected(_selected, false);
+            if (_clothesline) ClearCardCache();
+            _renderedQuery = null;
+            _items.Clear();
+            _loadedRecordCount = 0;
+            _slots.Clear();
+            _list.Children.Clear();
+            _selected = -1;
+            _hasMore = false;
+
+            var now = DateTimeOffset.Now;
+            if (tab == HistoryTab.Todos)
+            {
+                var filtered = todos!
+                    .Where(t => needle.Length == 0 || SearchText.Matches(needle, SearchText.Normalize($"{t.Title} {t.Detail}")))
+                    .OrderBy(t => t.Completed)
+                    .ThenBy(t => t.Due ?? DateTimeOffset.MaxValue)
+                    .ThenByDescending(t => t.Created)
+                    .ToList();
+                foreach (var todo in filtered)
+                {
+                    var card = new TodoCard(todo, now, _palette, hanging: _clothesline);
+                    var created = card;
+                    card.Element.Tapped += (_, e) =>
+                    {
+                        e.Handled = true;
+                        EndIntro();
+                        Select(_items.IndexOf(created));
+                    };
+                    card.Element.DoubleTapped += async (_, e) =>
+                    {
+                        e.Handled = true;
+                        await ActivateTodoAsync(created.Todo);
+                    };
+                    card.Element.ContextRequested += (_, args) => ShowCardContextMenu(created.Element, created, args);
+                    _items.Add(card);
+                    _list.Children.Add(_clothesline ? SlotFor(card).Element : card.Element);
+                }
+                var openCount = filtered.Count(t => !t.Completed);
+                _count.Text = L($"{openCount} 项未完成", $"{openCount} open");
+            }
+            else
+            {
+                foreach (var (qr, imagePath, hasImage) in qrCodes!)
+                {
+                    var card = new QrCard(qr, imagePath, hasImage, now, _palette, hanging: _clothesline, scale: _scale);
+                    var created = card;
+                    card.Element.Tapped += (_, e) =>
+                    {
+                        e.Handled = true;
+                        EndIntro();
+                        Select(_items.IndexOf(created));
+                    };
+                    card.Element.DoubleTapped += async (_, e) =>
+                    {
+                        e.Handled = true;
+                        await CopyQrAsync(created);
+                    };
+                    card.Element.ContextRequested += (_, args) => ShowCardContextMenu(created.Element, created, args);
+                    _items.Add(card);
+                    _list.Children.Add(_clothesline ? SlotFor(card).Element : card.Element);
+                }
+                _count.Text = L($"{qrCodes.Count} 个", $"{qrCodes.Count}");
+            }
+            if (_collapsedCount is not null) _collapsedCount.Text = _count.Text;
+
+            if (_empty is not null) _body.Children.Remove(_empty);
+            _empty = null;
+            if (_items.Count == 0)
+            {
+                _empty = BuildEmptyState(searching: !string.IsNullOrWhiteSpace(searchText));
+                _body.Children.Insert(1, _empty);
+            }
+            var index = previous is null ? 0 : _items.FindIndex(c => c.Id == previous);
+            Select(Math.Max(0, index), animate: false, bringIntoView: !preserveScroll || index < 0);
+            if (!preserveScroll)
+            {
+                _pendingScrollOffset = null;
+                _scroller.ChangeView(0, null, null, disableAnimation: true);
+            }
+            else if (_items.Count > 0 && savedOffset > 0)
+            {
+                ScheduleRestoreScrollOffset(savedOffset, gen);
+            }
+            else
+            {
+                _pendingScrollOffset = null;
+            }
+            UpdateToolbarActionStates();
+            UpdateCollapsedFilterChip();
+        }
+        catch (OperationCanceledException)
+        {
+            // 被新的查询取代
+        }
+        catch (Exception error)
+        {
+            Log.Error("查询待办或二维码失败", error);
+        }
+        finally
+        {
+            if (ReferenceEquals(_query, cancellation)) _query = null;
+            cancellation.Dispose();
+        }
+    }
+
     private async void LoadMoreIfNeeded()
     {
-        if (!_hasMore || _loadingMore || _scroller.HorizontalOffset < _scroller.ScrollableWidth - 2 * HistoryCard.Size) return;
+        if (!_selectedTab.ShowsHistoryRecords() || !_hasMore || _loadingMore || _scroller.HorizontalOffset < _scroller.ScrollableWidth - 2 * HistoryCard.Size) return;
         _loadingMore = true;
         try
         {
@@ -1121,6 +1380,37 @@ public sealed partial class HistoryWindow : Window
             {
                 menu.Items.Add(item);
             }
+        }
+        else if (card is TodoCard tc)
+        {
+            var todo = tc.Todo;
+            menu.Items.Add(MenuItem(L("粘贴", "Paste"), Icons.Paste, () => ActivateTodoAsync(todo)));
+            menu.Items.Add(MenuItem(
+                todo.Completed ? L("标记为未完成", "Mark as Incomplete") : L("标记为完成", "Mark as Completed"),
+                Icons.Check,
+                () => ToggleTodoCompletedAsync(todo)));
+            menu.Items.Add(MenuItem(L("在待办面板中查看", "Open in Todos Panel"), Icons.Grid, () =>
+            {
+                Hide();
+                UtilitiesRequested?.Invoke(this, false);
+            }));
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var delete = MenuItem(L("删除", "Delete"), Icons.Delete, () => DeleteTodoAsync(todo));
+            delete.Foreground = Palette.Brush(_palette.Danger);
+            menu.Items.Add(delete);
+        }
+        else if (card is QrCard qc)
+        {
+            menu.Items.Add(MenuItem(L("复制二维码图片", "Copy QR Code Image"), Icons.Copy, () => CopyQrAsync(qc)));
+            menu.Items.Add(MenuItem(L("在二维码面板中查看", "Open in QR Panel"), Icons.Grid, () =>
+            {
+                Hide();
+                UtilitiesRequested?.Invoke(this, true);
+            }));
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var delete = MenuItem(L("删除", "Delete"), Icons.Delete, () => DeleteQrAsync(qc));
+            delete.Foreground = Palette.Brush(_palette.Danger);
+            menu.Items.Add(delete);
         }
         menu.Opening += (_, _) =>
         {
@@ -1307,6 +1597,8 @@ public sealed partial class HistoryWindow : Window
                 e.Handled = true;
                 if (_isMultiSelecting) return;
                 if (SelectedItem is GroupCard gc) OpenFolder(gc.Summary, gc.Element);
+                else if (SelectedItem is TodoCard tc) await ActivateTodoAsync(tc.Todo);
+                else if (SelectedItem is QrCard qc) await CopyQrAsync(qc);
                 else await PasteSelectedAsync();
                 return;
             case VirtualKey.Space when !typing:
@@ -1335,7 +1627,7 @@ public sealed partial class HistoryWindow : Window
                 else Hide();
                 break;
             case VirtualKey.Tab:
-                SelectFilter(_filterIndex + (shift ? -1 : 1), reload: true);
+                SelectTab(_settings.Current.HistoryTabs.AdvanceTab(_selectedTab, shift ? -1 : 1), reload: true);
                 break;
             case VirtualKey.F when ctrl:
                 ExpandToolbar();
@@ -1345,8 +1637,11 @@ public sealed partial class HistoryWindow : Window
             case VirtualKey.G when ctrl:
                 BeginNewGroupFromSelection();
                 break;
-            case >= VirtualKey.Number1 and <= VirtualKey.Number6 when ctrl:
-                SelectFilter(e.Key - VirtualKey.Number1, reload: true);
+            case >= VirtualKey.Number1 and <= VirtualKey.Number7 when ctrl:
+                if (_settings.Current.HistoryTabs.TabAtShortcutNumber((int)(e.Key - VirtualKey.Number1) + 1) is { } shortcutTab)
+                {
+                    SelectTab(shortcutTab, reload: true);
+                }
                 break;
             case VirtualKey.N when ctrl:
                 if (Selected is { Kind: ClipboardKind.Text or ClipboardKind.Link } todoRecord) TodoRequested?.Invoke(this, todoRecord);
@@ -1398,8 +1693,111 @@ public sealed partial class HistoryWindow : Window
         }
     }
 
+    private async Task ActivateTodoAsync(TodoRecord todo)
+    {
+        var text = string.IsNullOrWhiteSpace(todo.Detail) ? todo.Title : $"{todo.Title}\n{todo.Detail.Trim()}";
+        HideNow();
+        try
+        {
+            await _writeText(text);
+            var target = PasteTargetWindow;
+            var outcome = target.IsEmpty ? PasteOutcome.CopiedOnly : await _pasteTarget.PasteIntoAsync(target);
+            if (outcome == PasteOutcome.CopiedOnly)
+            {
+                Notice?.Invoke(this, L("已复制到剪贴板，请在目标窗口手动粘贴。", "Copied to clipboard. Paste manually in the target window."));
+            }
+        }
+        catch (Exception error)
+        {
+            Log.Error("粘贴待办失败", error);
+            Notice?.Invoke(this, L($"粘贴失败：{error.Message}", $"Paste failed: {error.Message}"));
+        }
+    }
+
+    private async Task ToggleTodoCompletedAsync(TodoRecord todo)
+    {
+        try
+        {
+            await Task.Run(() => _store.SaveTodo(todo with { Completed = !todo.Completed }));
+            if (_destroying) return;
+            ShowBanner(
+                todo.Completed ? L("已标记为未完成", "Marked as incomplete") : L("已标记为完成", "Marked as completed"),
+                Icons.Check,
+                _palette.Success);
+            Reload(keepSelection: true, preserveScroll: _clothesline);
+        }
+        catch (Exception error)
+        {
+            Log.Error("更新待办状态失败", error);
+            if (!_destroying) ShowBanner(L("无法保存待办，请检查磁盘空间和文件权限。", "Could not save todo. Check disk space and permissions."), Icons.Warning, _palette.Danger);
+        }
+    }
+
+    private async Task DeleteTodoAsync(TodoRecord todo)
+    {
+        try
+        {
+            await Task.Run(() => _store.DeleteUtility(todo.Id, qr: false));
+            if (_destroying) return;
+            ShowBanner(L("待办已删除", "Todo deleted"), Icons.Delete, _palette.Danger);
+            Reload(keepSelection: true, preserveScroll: _clothesline);
+        }
+        catch (Exception error)
+        {
+            Log.Error("删除待办失败", error);
+            if (!_destroying) ShowBanner(L("无法删除待办，请检查磁盘空间和文件权限。", "Could not delete todo. Check disk space and permissions."), Icons.Warning, _palette.Danger);
+        }
+    }
+
+    private async Task CopyQrAsync(QrCard card)
+    {
+        try
+        {
+            if (!File.Exists(card.ImageFilePath)) throw new FileNotFoundException(L("二维码图片不存在", "QR code image not found"), card.ImageFilePath);
+            var bytes = await File.ReadAllBytesAsync(card.ImageFilePath);
+            await _copyImage(bytes);
+            Hide();
+        }
+        catch (Exception error)
+        {
+            Log.Error("复制二维码失败", error);
+            if (!_destroying) ShowBanner(L("无法读取二维码图片", "Unable to read QR code image"), Icons.Warning, _palette.Danger);
+        }
+    }
+
+    private async Task DeleteQrAsync(QrCard card)
+    {
+        try
+        {
+            await Task.Run(() =>
+            {
+                _store.DeleteUtility(card.Qr.Id, qr: true);
+                try { if (File.Exists(card.ImageFilePath)) File.Delete(card.ImageFilePath); }
+                catch { /* 忽略图片文件清理失败 */ }
+            });
+            if (_destroying) return;
+            ShowBanner(L("二维码已删除", "QR code deleted"), Icons.Delete, _palette.Danger);
+            Reload(keepSelection: true, preserveScroll: _clothesline);
+        }
+        catch (Exception error)
+        {
+            Log.Error("删除二维码失败", error);
+            if (!_destroying) ShowBanner(L("无法删除二维码，请检查磁盘空间和文件权限。", "Could not delete QR code. Check disk space and permissions."), Icons.Warning, _palette.Danger);
+        }
+    }
+
     private async Task DeleteSelectedAsync()
     {
+        if (SelectedItem is TodoCard tc)
+        {
+            await DeleteTodoAsync(tc.Todo);
+            return;
+        }
+        if (SelectedItem is QrCard qc)
+        {
+            await DeleteQrAsync(qc);
+            return;
+        }
         if (Selected is not { } record) return;
         try
         {
