@@ -82,7 +82,7 @@ struct ClotheslineHistoryPanelView: View {
 
     var body: some View {
         let _ = theme.revision
-        panelVisual
+        panelDataChanges
     }
 
     // MARK: - body 分段
@@ -94,7 +94,7 @@ struct ClotheslineHistoryPanelView: View {
 
     /// 视觉修饰：拖拽淡出、配色、背景与动画。
     private var panelVisual: some View {
-        panelLifecycle
+        panelLayout
             // 拖拽期间面板淡出，让用户看清并命中下层应用。
             .opacity(dragState.isDragging ? 0.25 : 1)
             .animation(reduceMotion ? nil : PanelDesign.quickAnimation, value: dragState.isDragging)
@@ -111,7 +111,7 @@ struct ClotheslineHistoryPanelView: View {
 
     /// 首屏装载与展示换代。
     private var panelLifecycle: some View {
-        panelSelectionChanges
+        panelVisual
             .onAppear {
                 model.rebuildDisplayedRecords()
                 model.requestDatabasePage()
@@ -144,7 +144,7 @@ struct ClotheslineHistoryPanelView: View {
 
     /// 选中项、检查器与多选状态的联动。
     private var panelSelectionChanges: some View {
-        panelDataChanges
+        panelLifecycle
             .onChange(of: appState.loadedHistoryQuery) {
                 // 结果换代整体放进一个动画事务：留下的卡片滑到新位置，增删的卡片淡入淡出。
                 withAnimation(reduceMotion ? nil : PanelDesign.panelAnimation) {
@@ -170,7 +170,7 @@ struct ClotheslineHistoryPanelView: View {
 
     /// 数据源变化触发的重建与自动收起判定。
     private var panelDataChanges: some View {
-        panelLayout
+        panelSelectionChanges
             .onChange(of: appState.records) {
                 model.rebuildDisplayedRecords()
                 model.ensureValidSelection()
