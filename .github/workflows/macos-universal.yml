@@ -1,20 +1,24 @@
 name: macOS Universal DMG
 
-# 自用 fork：上游 macOS 发行包是 arm64-only（dmg 里的 Mach-O 只有 arm64 切片），
-# Intel Mac 上无法运行（bad CPU type in executable）。这里交叉编译出 arm64 + x86_64
-# 双切片，打 ad-hoc 签名的 dmg 供自用。
+# 官方 macOS 发行包只有 arm64 切片，Intel Mac 上直接 `bad CPU type in executable`。
+# 这个工作流手动触发，交叉编译出 arm64 + x86_64 双切片，打一个 ad-hoc 签名的 dmg 作为
+# artifact 供 Intel 机器使用。它**不参与正式发版**：不签名、不公证，也不注入 Sparkle 更新源
+# （`Scripts/build-app.sh --adhoc` 会跳过），因此不会被“更新”回 arm64 官方包。
 #
-# 注意：没有 Developer ID 证书，所以不签名、不公证；下载后需自行
-# `xattr -dr com.apple.quarantine /Applications/PastePlus.app`（或右键 → 打开）。
-# 也不注入官方 Sparkle 更新源（Scripts/build-app.sh --adhoc 会跳过），不会被“更新”成 arm64 官方包。
+# 下载后需要去掉隔离标记：`xattr -dr com.apple.quarantine /Applications/PastePlus.app`。
+#
+# runner 默认用 macos-26：GitHub 托管的 macos-15 / macos-15-arm64 近期几乎拿不到机器
+# （排队到超时被回收，报 `The job was not acquired by Runner of type hosted`）。
+# 注意 macos-26 的 Xcode 26 / Swift 6.2 需要配合「拆分 ClotheslineHistoryPanelView.body」
+# 的修复才能编译（否则类型检查超时），见 #2。
 
 on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label (macos-15 / macos-15-arm64 / macos-26)"
+        description: "Runner label (macos-26 / macos-26-arm64 / macos-15 / macos-15-arm64)"
         type: string
-        default: macos-15
+        default: macos-26
       swift_args:
         description: "Extra SwiftPM args"
         type: string
