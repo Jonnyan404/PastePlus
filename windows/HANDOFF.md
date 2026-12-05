@@ -45,10 +45,10 @@
    - 新增 `ClotheslineDropPolicy.SessionTracker` 校验拖拽会话，为晾衣架内的 `FolderGridWindow` 接入卡片拖出、点击穿透/半透明（`LWA_ALPHA = 64`），并在隐藏、销毁、主题/语言重建及延迟回调时统一复位拖拽视觉、指针状态与点击穿透；拖放落点窗口查询排在恢复点击穿透与关闭收藏夹之前。
    - 晾衣架重开保留上次筛选标签、搜索词、选中项与横向滚动位置，收起态胶囊新增当前激活筛选标签胶囊；隐藏/粘贴导致历史重排后在后台刷新晾衣架并延迟恢复滚动位置；修复 `ResetToLatest` 与 `Escape` 清空搜索防抖竞态。
    - **验证状态**：macOS 上 `bash windows/scripts/check-on-mac.sh` 通过（`PastePlus.Tests` 385/385，`PastePlus.Windows.sln` + `PastePlus.MediaChecks` 0 错误、0 代码告警）；Windows x64 打包与实机验收（含 `glass` 主题 `DesktopAcrylicBackdrop` 下拖拽半透明、脱离窗口 `DropCompleted`、不接收拖放时的模拟粘贴回退以及重开滚动位置恢复）待完成。
-10. **Windows 11 23H2（22631）启动崩溃修复（GitHub Issue #1，分支 `fix/windows-switcher-fallback`）**：
+10. **Windows 11 23H2（22631）启动崩溃修复（GitHub Issue #1，已合并 `main` 并发布 `windows-v0.14.4` / build 26）**：
     - `AppWindow.IsShownInSwitchers = false` 在 Windows 11 23H2（22631）等系统上抛出 `NotImplementedException`（`E_NOTIMPL` / `SetShownInSwitchers failed.`），导致启动或打开浮窗直接崩溃退出。
     - 在 `WindowHelper.HideFromSwitchers` 新增 Win32 降级实现（加上 `WS_EX_TOOLWINDOW`、移除 `WS_EX_APPWINDOW` 并调用 `SetWindowPos(..., SWP_FRAMECHANGED)`），在 `WindowChrome.HideFromSwitchers` 统一捕获异常并缓存降级状态，替换 `HistoryWindow` / `TrayWindow` / `FolderGridWindow` / `CaptureHost` / `PinWindow` / `RecordingWindow`（含倒计时窗）/ `ScrollingCaptureWindow`（含预览窗）共 9 处调用。
-    - **验证状态**：macOS 上 `bash windows/scripts/check-on-mac.sh` 通过；Windows x64 打包及 Windows 11 23H2（22631）实机启动/切窗验收待完成。
+    - **验证状态**：macOS 上 `bash windows/scripts/check-on-mac.sh` 通过，已触发 GitHub Actions Windows x64 打包与冒烟测试；Windows 11 23H2（22631）实机启动/切窗验收待用户复测确认。
 
 界面规格（字号、间距、圆角、配色、动效、交互、文案和取舍原则）整理在 [DESIGN.md](DESIGN.md)，数值来自 mac Swift 源码；
 两者不一致时以 mac 源码为准并修正 DESIGN.md。文末有 Swift ↔ C# 文件对照。
