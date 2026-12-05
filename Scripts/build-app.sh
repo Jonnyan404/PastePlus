@@ -82,20 +82,31 @@ fi
 # 这一对只用于收敛导出表（约省 252 KB 未压缩 / 116 KB 压缩），所以多架构构建时丢掉。
 if [[ -n "${PASTEPLUS_SWIFT_ARGS:-}" ]]; then
     read -r -a EXTRA_SWIFT_ARGS <<< "$PASTEPLUS_SWIFT_ARGS"
-    FILTERED_SWIFT_ARGS=()
-    SKIP_LINKER_VALUE=0
-    for ARG in "${SWIFT_BUILD_ARGS[@]}"; do
-        if [[ "$SKIP_LINKER_VALUE" == 1 ]]; then
-            SKIP_LINKER_VALUE=0
-            continue
+    ARCH_COUNT=0
+    for ARG in "${EXTRA_SWIFT_ARGS[@]}"; do
+        if [[ "$ARG" == "--arch" || "$ARG" == --arch=* ]]; then
+            ARCH_COUNT=$((ARCH_COUNT + 1))
         fi
-        if [[ "$ARG" == "-Xlinker" ]]; then
-            SKIP_LINKER_VALUE=1
-            continue
-        fi
-        FILTERED_SWIFT_ARGS+=("$ARG")
     done
-    SWIFT_BUILD_ARGS=("${FILTERED_SWIFT_ARGS[@]}" "${EXTRA_SWIFT_ARGS[@]}")
+    if [[ "$ARCH_COUNT" -ge 2 ]]; then
+        FILTERED_SWIFT_ARGS=()
+        IDX=0
+        while [[ "$IDX" -lt "${#SWIFT_BUILD_ARGS[@]}" ]]; do
+            if [[ "$((IDX + 3))" -lt "${#SWIFT_BUILD_ARGS[@]}" \
+                && "${SWIFT_BUILD_ARGS[$IDX]}" == "-Xlinker" \
+                && "${SWIFT_BUILD_ARGS[$((IDX + 1))]}" == "-exported_symbol" \
+                && "${SWIFT_BUILD_ARGS[$((IDX + 2))]}" == "-Xlinker" \
+                && "${SWIFT_BUILD_ARGS[$((IDX + 3))]}" == "_main" ]]; then
+                IDX=$((IDX + 4))
+                continue
+            fi
+            FILTERED_SWIFT_ARGS+=("${SWIFT_BUILD_ARGS[$IDX]}")
+            IDX=$((IDX + 1))
+        done
+        SWIFT_BUILD_ARGS=("${FILTERED_SWIFT_ARGS[@]}" "${EXTRA_SWIFT_ARGS[@]}")
+    else
+        SWIFT_BUILD_ARGS+=("${EXTRA_SWIFT_ARGS[@]}")
+    fi
 fi
 VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
 BUILD_NUMBER="$(tr -d '[:space:]' < "$ROOT_DIR/BUILD_NUMBER")"
@@ -170,7 +181,7 @@ done < <(
             sub(/ \(offset [0-9]+\)$/, "")
             if ($0 ~ /\.xctoolchain\//) print
         }
-    '
+    ' | sort -u
 )
 # 正式包先归档独立 .dSYM 以便崩溃符号化，再剥离 N_STAB 调试映射（含本机路径）与非动态符号。
 # 必须在 DEBUG_TOOLS_MARKERS 检查之后执行，且调试版保留符号方便本地排障。

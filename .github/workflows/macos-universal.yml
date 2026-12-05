@@ -16,9 +16,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label (macos-26 / macos-26-arm64 / macos-15 / macos-15-arm64)"
-        type: string
+        description: "Runner label"
+        type: choice
         default: macos-26
+        options:
+          - macos-26
+          - macos-26-arm64
+          - macos-15
+          - macos-15-arm64
       swift_args:
         description: "Extra SwiftPM args"
         type: string
