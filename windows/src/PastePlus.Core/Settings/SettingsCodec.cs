@@ -104,9 +104,12 @@ public static class SettingsCodec
             Language = Localization.AppLocalization.Decode(ReadString(root, "language")),
             HistoryPanelStyle = DecodePanelStyle(ReadString(root, "historyPanelStyle")) ?? defaults.HistoryPanelStyle,
             HistoryPanelPlacement = ReadString(root, "historyPanelPlacement") == "top" ? HistoryPanelPlacement.Top : HistoryPanelPlacement.Bottom,
+            HistoryTabs = DecodeHistoryTabs(root["historyTabs"] as JsonObject),
+            OpenTodoInHistoryPanel = ReadBool(root, "openTodoInHistoryPanel") ?? defaults.OpenTodoInHistoryPanel,
+            LastHistoryTab = DecodeHistoryTab(ReadString(root, "lastHistoryTab")),
             TodoPanelOnLeft = ReadString(root, "todoPanelPlacement") == "left",
             QuickActions = DecodeQuickActions(root["quickActions"] as JsonArray),
-        };
+        }.NormalizeHistoryTabs();
     }
 
     /// <summary>把设置写回 <paramref name="original"/> 的副本，未知键原样保留。</summary>
@@ -175,6 +178,13 @@ public static class SettingsCodec
             _ => "cards",
         };
         root["historyPanelPlacement"] = settings.HistoryPanelPlacement == HistoryPanelPlacement.Top ? "top" : "bottom";
+        var normalizedSettings = settings.NormalizeHistoryTabs();
+        EncodeHistoryTabs(root, normalizedSettings.HistoryTabs);
+        root["openTodoInHistoryPanel"] = normalizedSettings.OpenTodoInHistoryPanel;
+        if (normalizedSettings.LastHistoryTab is { } lastHistoryTab)
+            root["lastHistoryTab"] = lastHistoryTab.RawValue();
+        else
+            root.Remove("lastHistoryTab");
         root["todoPanelPlacement"] = settings.TodoPanelOnLeft ? "left" : "right";
         root.Remove("showHistoryInspector");
         root["quickActions"] = new JsonArray(settings.QuickActions.Select(binding => (JsonNode)new JsonObject
@@ -329,6 +339,37 @@ public static class SettingsCodec
         "cursor" => HistoryPanelStyle.Cursor,
         _ => null,
     };
+
+    private static HistoryTab? DecodeHistoryTab(string? value) =>
+        HistoryTabs.TryParse(value, out var tab) ? tab : null;
+
+    private static HistoryTabSettings DecodeHistoryTabs(JsonObject? node)
+    {
+        if (node is null) return HistoryTabSettings.Default;
+        var order = DecodeHistoryTabList(node["order"] as JsonArray);
+        var hidden = DecodeHistoryTabList(node["hidden"] as JsonArray);
+        return HistoryTabSettings.Create(order, hidden);
+    }
+
+    private static List<HistoryTab> DecodeHistoryTabList(JsonArray? array)
+    {
+        var result = new List<HistoryTab>();
+        if (array is null) return result;
+        foreach (var item in array)
+        {
+            if (item is JsonValue value && value.TryGetValue(out string? raw) && HistoryTabs.TryParse(raw, out var tab))
+                result.Add(tab);
+        }
+        return result;
+    }
+
+    private static void EncodeHistoryTabs(JsonObject root, HistoryTabSettings tabs)
+    {
+        var node = root["historyTabs"] as JsonObject ?? new JsonObject();
+        node["order"] = new JsonArray(tabs.Order.Select(tab => (JsonNode)JsonValue.Create(tab.RawValue())!).ToArray());
+        node["hidden"] = new JsonArray(tabs.Hidden.Select(tab => (JsonNode)JsonValue.Create(tab.RawValue())!).ToArray());
+        if (root["historyTabs"] is not JsonObject) root["historyTabs"] = node;
+    }
 
     private static bool? ReadBool(JsonObject node, string key) =>
         node[key] is JsonValue value && value.TryGetValue(out bool result) ? result : null;

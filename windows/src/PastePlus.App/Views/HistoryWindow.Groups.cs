@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
 using PastePlus.Core.Presentation;
+using PastePlus.Core.Settings;
 using PastePlus.Native.Windowing;
 using Windows.Graphics;
 using Windows.UI;
@@ -42,7 +43,7 @@ public sealed partial class HistoryWindow
     private Border _multiSelectToolbarButton = null!;
     private Guid? _renderedCollectingGroupId;
 
-    private bool IsFavoritesFilter => _filterIndex == 4;
+    private bool IsFavoritesFilter => _selectedTab == HistoryTab.Favorites;
 
     private FolderGridWindow EnsureFolderGrid()
     {
@@ -596,17 +597,23 @@ public sealed partial class HistoryWindow
 
     private void UpdateToolbarActionStates()
     {
-        var hasRecord = Selected is not null;
+        var showsHistory = _selectedTab.ShowsHistoryRecords();
+        var hasRecord = showsHistory && Selected is not null;
         if (_folderToolbarButton is not null)
         {
             _folderToolbarButton.Opacity = hasRecord ? 1 : 0.42;
             _folderToolbarButton.IsHitTestVisible = hasRecord;
         }
-        var canMulti = _items.Any(i => i is HistoryCard);
+        var canMulti = showsHistory && _items.Any(i => i is HistoryCard);
         if (_multiSelectToolbarButton is not null)
         {
             _multiSelectToolbarButton.Opacity = canMulti ? 1 : 0.42;
             _multiSelectToolbarButton.IsHitTestVisible = canMulti;
+        }
+        if (_deleteToolbarButton is not null)
+        {
+            _deleteToolbarButton.Visibility = showsHistory ? Visibility.Visible : Visibility.Collapsed;
+            _deleteToolbarButton.IsHitTestVisible = showsHistory;
         }
     }
 

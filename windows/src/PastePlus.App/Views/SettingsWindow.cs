@@ -400,8 +400,14 @@ public sealed partial class SettingsWindow : Window
             placement.IsHitTestVisible = style != HistoryPanelStyle.Cursor;
         }
         SyncPlacement(current.HistoryPanelStyle);
-        var todoPlacement = Row(L("待办面板位置", "Todos Panel Position"), L("贴靠在屏幕的右侧或左侧边缘。", "Dock to the right or left edge of the screen."),
+        string TodoPlacementDetail(bool openInHistory) => openInHistory
+            ? L("待办快捷键当前会改为打开历史面板；独立待办面板仍贴靠在屏幕右侧或左侧边缘。", "The Todos shortcut currently opens in History; the standalone Todos panel still docks to the right or left edge.")
+            : L("贴靠在屏幕的右侧或左侧边缘。", "Dock to the right or left edge of the screen.");
+        var todoPlacement = Row(L("待办面板位置", "Todos Panel Position"), TodoPlacementDetail(current.OpenTodoInHistoryPanel),
             Segmented([L("右侧", "Right"), L("左侧", "Left")], current.TodoPanelOnLeft ? 1 : 0, index => _settings.Update(s => s with { TodoPanelOnLeft = index == 1 })));
+        var todoPlacementDetail = todoPlacement.Children[0] is StackPanel todoTextStack && todoTextStack.Children.Count > 1
+            ? todoTextStack.Children[1] as TextBlock
+            : null;
         page.Children.Add(Group(L("面板布局", "Panel Layout"), null,
             Row(L("历史面板形态", "History Panel Style"), L("晾衣架：透明背景，卡片夹在横杆上，可以拖到其他应用里粘贴。跟随光标：在鼠标旁弹出紧凑面板，可直接搜索、Tab 切换分类、方向键选择。", "Clothesline: transparent bar where cards clip onto a rail and can be dragged into other apps. At Cursor: compact panel near the pointer with search, Tab switching, and arrow navigation."),
                 Segmented([L("卡片栏", "Card Bar"), L("晾衣架", "Clothesline"), L("跟随光标", "At Cursor")], (int)current.HistoryPanelStyle, index =>
@@ -411,6 +417,14 @@ public sealed partial class SettingsWindow : Window
                 })),
             placement,
             todoPlacement));
+
+        page.Children.Add(BuildHistoryTabsGroup(() =>
+        {
+            if (todoPlacementDetail is not null)
+            {
+                todoPlacementDetail.Text = TodoPlacementDetail(_settings.Current.OpenTodoInHistoryPanel);
+            }
+        }));
 
         page.Children.Add(BuildFileSavingGroup());
 
@@ -1016,6 +1030,10 @@ public sealed partial class SettingsWindow : Window
         status.TextWrapping = TextWrapping.Wrap;
         status.Margin = new Thickness(4, 0, 4, 0);
         status.Visibility = Visibility.Collapsed;
+        var openTodoRowHost = new Border();
+        void RefreshOpenTodoRow() => openTodoRowHost.Child = BuildOpenTodoInHistoryRow(_settings.Current, inShortcutsPage: true);
+        RefreshOpenTodoRow();
+
         // 与 mac 相同：后设置的生效，同一组合键原来所在的位置自动清空；截图快捷键不能被占用。
         FrameworkElement Box(HotKeySlot slot, bool plainKeys = false)
         {
@@ -1030,7 +1048,12 @@ public sealed partial class SettingsWindow : Window
                     return;
                 }
                 _settings.Update(_ => result.Settings);
-                if (result.Cleared.Count == 0) { status.Visibility = Visibility.Collapsed; return; }
+                if (result.Cleared.Count == 0)
+                {
+                    status.Visibility = Visibility.Collapsed;
+                    if (slot == HotKeySlot.Todo) RefreshOpenTodoRow();
+                    return;
+                }
                 var titles = string.Join(L("、", ", "), result.Cleared.Select(other => L($"「{HotKeyAssignment.Title(_settings.Current, other)}」", HotKeyAssignment.Title(_settings.Current, other))));
                 _hotKeyStatus = L($"{key} 改给了「{slot.Title}」，已清除{titles}上的相同快捷键。", $"Assigned {key} to {slot.Title} and cleared it from {titles}.");
                 _hotKeyStatusColor = _palette.Warning;
@@ -1056,6 +1079,7 @@ public sealed partial class SettingsWindow : Window
         page.Children.Add(Group(L("全局快捷键", "Global Shortcuts"), L("在任何应用中都可以使用。点击输入框后按下新的组合键；Backspace 清除，Esc 取消。F1–F24 可以单独作为快捷键。", "Works in any app. Click a box and press a new key combination; Backspace to clear, Esc to cancel. F1–F24 can be used alone."),
             Row(L("打开历史面板", "Open History"), null, Box(HotKeySlot.History)),
             Row(L("待办", "Todos"), null, Box(HotKeySlot.Todo)),
+            openTodoRowHost,
             Row(L("拼图", "Collage"), null, Box(HotKeySlot.Collage)),
             Row(L("区域截图", "Screenshot"), null, Box(HotKeySlot.Screenshot)),
             Row(L("识别文字", "OCR"), L("截图后直接识别选区里的文字。", "Capture a region and recognize text immediately."), Box(HotKeySlot.Ocr))));
@@ -1071,7 +1095,7 @@ public sealed partial class SettingsWindow : Window
             ShortcutRow(L("粘贴选中的记录", "Paste selected item"), L("Enter / 双击", "Enter / Double-click")),
             ShortcutRow(L("选择上一条 / 下一条", "Select previous / next"), "← → / ↑ ↓"),
             ShortcutRow(L("搜索", "Search"), "Ctrl+F"),
-            ShortcutRow(L("切换筛选", "Switch filter"), "Tab / Ctrl+1–6"),
+            ShortcutRow(L("切换筛选", "Switch filter"), "Tab / Ctrl+1–7"),
             ShortcutRow(L("删除选中的记录", "Delete selected item"), "Shift+Delete / Ctrl+Backspace"),
             ShortcutRow(L("清空搜索 / 关闭面板", "Clear search / Close panel"), "Esc")));
     }

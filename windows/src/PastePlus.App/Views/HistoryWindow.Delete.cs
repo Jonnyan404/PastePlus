@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using PastePlus.Core.Diagnostics;
 using PastePlus.Core.Models;
 using PastePlus.Core.Presentation;
+using PastePlus.Core.Settings;
 using static PastePlus.App.Views.PanelControls;
 
 namespace PastePlus.App.Views;
@@ -17,9 +18,8 @@ public sealed partial class HistoryWindow
 
     private void ShowDeleteConfirmation()
     {
-        if (_deleteDialog is not null) return;
-        var (title, filter) = Filters[_filterIndex];
-        var state = new HistoryDeleteConfirmation(filter, favorites: _filterIndex == 4, title);
+        if (_deleteDialog is not null || !_selectedTab.ShowsHistoryRecords()) return;
+        var state = new HistoryDeleteConfirmation(_selectedTab.QueryFilter(), favorites: _selectedTab == HistoryTab.Favorites, _selectedTab.Title());
         _deleteDialog = new DeleteConfirmationView(_palette, state, _history.CountRecords, DeleteConfirmed, () => CloseDeleteConfirmation(), withScrim: !_clothesline);
         var element = _deleteDialog.Element;
         if (_clothesline)

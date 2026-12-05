@@ -48,6 +48,10 @@ final class AppState: ObservableObject {
     /// Short-lived clipboard ingestion feedback; persistence health stays in `persistenceMessage`.
     @Published private(set) var clipboardFeedback: ClipboardIngestionFeedback?
     @Published private(set) var historyPresentationID = 0
+    @Published private(set) var lastHistoryTab: HistoryFilter?
+    private(set) var pendingHistoryTab: HistoryFilter?
+    @Published private(set) var historyTabRequestID = 0
+    private(set) var requestedHistoryTab: HistoryFilter?
     @Published private(set) var historyUsage = HistoryUsage()
     @Published private(set) var historyTotalCount = 0
     @Published private(set) var historyHasMore = false
@@ -101,6 +105,7 @@ final class AppState: ObservableObject {
 
     init(launchAtLoginManager: LaunchAtLoginManaging = ServiceManagementLaunchAtLoginManager()) {
         self.launchAtLoginManager = launchAtLoginManager
+        self.lastHistoryTab = settings.lastHistoryTab
     }
 
     func load() {
@@ -121,6 +126,7 @@ final class AppState: ObservableObject {
         todos = snapshot.todos.sorted { $0.createdAt > $1.createdAt }
         qrCodes = snapshot.qrCodes.sorted { $0.createdAt > $1.createdAt }
         settings = snapshot.settings
+        lastHistoryTab = settings.lastHistoryTab
         AppLocalization.setPreference(settings.language)
         PanelThemeController.shared.notifyLanguageChanged()
         persistResolvedHotKeyConflictsIfNeeded()
@@ -351,8 +357,37 @@ final class AppState: ObservableObject {
         historyRevision &+= 1
     }
 
-    func prepareHistoryPresentation() {
+    var currentResolvedHistoryTab: HistoryFilter {
+        settings.historyTabs.resolvedTab(for: lastHistoryTab)
+    }
+
+    func prepareHistoryPresentation(selecting tab: HistoryFilter? = nil) {
+        pendingHistoryTab = tab
         historyPresentationID &+= 1
+    }
+
+    func consumePendingHistoryTab() -> HistoryFilter? {
+        defer { pendingHistoryTab = nil }
+        return pendingHistoryTab
+    }
+
+    func requestHistoryTab(_ tab: HistoryFilter) {
+        requestedHistoryTab = tab
+        historyTabRequestID &+= 1
+    }
+
+    func consumeRequestedHistoryTab() -> HistoryFilter? {
+        defer { requestedHistoryTab = nil }
+        return requestedHistoryTab
+    }
+
+    func rememberHistoryTab(_ tab: HistoryFilter) {
+        guard lastHistoryTab != tab || settings.lastHistoryTab != tab else { return }
+        lastHistoryTab = tab
+        settings.lastHistoryTab = tab
+        if persistenceWritesAllowed {
+            scheduleSettingsSave()
+        }
     }
 
     /// 保存成功后同步历史查询和菜单栏收藏，失败不改变界面状态。
@@ -652,6 +687,12 @@ final class AppState: ObservableObject {
         }
         next.historyLimits = validatedLimits
         next.soundFeedback = next.soundFeedback.clamped()
+        next.normalizeHistoryTabs()
+        if let currentLastTab = lastHistoryTab, !next.historyTabs.isVisible(currentLastTab) {
+            let clamped = next.historyTabs.resolvedTab(for: currentLastTab)
+            lastHistoryTab = clamped
+            next.lastHistoryTab = clamped
+        }
         // Apply theme and language before publishing so SwiftUI bodies read the new state.
         if previous.theme != next.theme || previous.themeSurfaceSolidity != next.themeSurfaceSolidity {
             PanelThemeController.shared.apply(next.theme, surfaceSolidity: next.themeSurfaceSolidity)

@@ -89,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hotKeyManager = HotKeyManager(
                 assignments: HotKeyAssignmentSet.from(settings: appState.settings),
                 onHistory: { [weak self] in self?.showHistoryPanel() },
-                onTodo: { [weak self] in self?.showTodoPanel() },
+                onTodo: { [weak self] in self?.handleTodoHotKey() },
                 onCollage: { [weak self] in self?.showCollagePanel() },
                 onScreenshot: { [weak self] in self?.startScreenshot() },
                 onOCRScreenshot: { [weak self] in self?.startScreenshot(autoOpenOCR: true) },
@@ -486,6 +486,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "Failed to load quick action record: \(error.localizedDescription)"
                 )
                 NSSound.beep()
+            }
+        }
+    }
+
+    private func handleTodoHotKey() {
+        guard !screenshotController.blocksGlobalPanelActions else {
+            appState.permissionMessage = L("录制或导出中，请先结束当前任务。", "Recording or exporting in progress. Finish the current task first.")
+            return
+        }
+        let style = appState.settings.historyPanelStyle
+        let isHistoryVisible = (style == .cursor ? menuBarDropdown?.isVisible == true : historyPanel?.isVisible == true)
+        let action = TodoShortcutRoutingPolicy.action(
+            openTodoInHistoryPanel: appState.settings.openTodoInHistoryPanel,
+            historyTabs: appState.settings.historyTabs,
+            historyPanelVisible: isHistoryVisible,
+            currentHistoryTab: appState.currentResolvedHistoryTab
+        )
+        switch action {
+        case .toggleStandaloneTodoPanel:
+            showTodoPanel()
+        case .showHistoryOnTodos:
+            if style == .cursor {
+                historyPanel?.hide(reason: "todo")
+                pasteTargetApplication = frontmostExternalApplication()
+                if todoPanel?.isPinned != true {
+                    todoPanel?.hide()
+                }
+                menuBarDropdown?.show(atCursor: NSEvent.mouseLocation, targetTab: .todos)
+            } else {
+                menuBarDropdown?.hide()
+                pasteTargetApplication = frontmostExternalApplication()
+                if todoPanel?.isPinned != true {
+                    todoPanel?.hide()
+                }
+                appState.prepareHistoryPresentation(selecting: .todos)
+                historyPanel?.show()
+            }
+        case .switchVisibleHistoryToTodos:
+            if style == .cursor {
+                menuBarDropdown?.selectTab(.todos)
+            } else {
+                appState.requestHistoryTab(.todos)
+            }
+        case .hideHistoryPanel:
+            if style == .cursor {
+                menuBarDropdown?.hide()
+                pasteTargetApplication = nil
+            } else {
+                historyPanel?.hide(reason: "todoHotkey")
+                pasteTargetApplication = nil
             }
         }
     }

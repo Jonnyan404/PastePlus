@@ -20,18 +20,6 @@ enum HistoryInspectorMode: Hashable {
 }
 
 extension HistoryFilter {
-    var title: String {
-        switch self {
-        case .all: L("全部", "All")
-        case .favorites: L("收藏", "Favorites")
-        case .text: L("文本", "Text")
-        case .link: L("链接", "Links")
-        case .image: L("图片", "Images")
-        case .todos: L("待办", "Todos")
-        case .qrCodes: L("二维码", "QR")
-        }
-    }
-
     /// 右上角删除按钮默认删除的范围。待办、二维码不显示这个按钮。
     var deleteScope: HistoryDeleteConfirmation.Scope {
         switch self {

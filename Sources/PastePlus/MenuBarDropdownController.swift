@@ -9,12 +9,23 @@ final class MenuBarDropdownSession: ObservableObject {
     struct OpenRequest: Equatable {
         let id = UUID()
         let viaKeyboard: Bool
+        let targetTab: HistoryFilter?
+    }
+
+    struct TabSwitchRequest: Equatable {
+        let id = UUID()
+        let tab: HistoryFilter
     }
 
     @Published private(set) var openRequest: OpenRequest?
+    @Published private(set) var tabSwitchRequest: TabSwitchRequest?
 
-    func requestOpen(viaKeyboard: Bool) {
-        openRequest = OpenRequest(viaKeyboard: viaKeyboard)
+    func requestOpen(viaKeyboard: Bool, targetTab: HistoryFilter? = nil) {
+        openRequest = OpenRequest(viaKeyboard: viaKeyboard, targetTab: targetTab)
+    }
+
+    func requestSelectTab(_ tab: HistoryFilter) {
+        tabSwitchRequest = TabSwitchRequest(tab: tab)
     }
 }
 
@@ -149,7 +160,7 @@ final class MenuBarDropdownController: NSObject {
     }
 
     /// 跟随光标：在指针所在屏幕上，按上下左右的剩余空间放下整个面板。
-    func show(atCursor cursor: NSPoint) {
+    func show(atCursor cursor: NSPoint, targetTab: HistoryFilter? = nil) {
         beginShowing()
         contentVisibility.isVisible = true
         statusButtonFrame = .zero
@@ -161,8 +172,12 @@ final class MenuBarDropdownController: NSObject {
         )
         panel.setFrame(NSRect(frame), display: true)
         panel.alphaValue = 1
-        session.requestOpen(viaKeyboard: true)
+        session.requestOpen(viaKeyboard: true, targetTab: targetTab)
         present()
+    }
+
+    func selectTab(_ tab: HistoryFilter) {
+        session.requestSelectTab(tab)
     }
 
     private func present() {
