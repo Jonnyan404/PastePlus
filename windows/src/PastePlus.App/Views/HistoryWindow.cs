@@ -201,7 +201,7 @@ public sealed partial class HistoryWindow : Window
         // 晾衣架没有边框，背景完全透明，只让有内容的区域接收鼠标。
         presenter.SetBorderAndTitleBar(hasBorder: !_clothesline, hasTitleBar: false);
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false; // 不出现在任务栏和 Alt+Tab 里
+        WindowChrome.HideFromSwitchers(this); // 不出现在任务栏和 Alt+Tab 里
         // 晾衣架改成纯弹出窗口：OverlappedPresenter 去边框后仍留着细边框，Windows 11 会沿整个窗口画描边和阴影。
         if (_clothesline)
         {

@@ -1,6 +1,7 @@
 using Windows.Win32;
 using Windows.Win32.Foundation;
 using Windows.Win32.Graphics.Dwm;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace PastePlus.Native.Windowing;
 
@@ -81,6 +82,34 @@ public static unsafe partial class WindowHelper
 
     /// <summary>Windows 11 上让无边框窗口也显示系统圆角；Windows 10 上调用无效果，也不会出错。</summary>
     public static void UseRoundedCorners(nint window) => SetRoundedCorners(window, true);
+
+    /// <summary>
+    /// Win32 降级隐藏任务栏与 Alt+Tab 入口：加上 WS_EX_TOOLWINDOW 并移除 WS_EX_APPWINDOW。
+    /// 用于 AppWindow.IsShownInSwitchers 在旧版 Windows（如 Windows 11 23H2 / 22631）上返回 E_NOTIMPL 时回退。
+    /// </summary>
+    public static void HideFromSwitchers(nint window)
+    {
+        if (window == 0) return;
+        var hwnd = (HWND)(void*)window;
+        var style = (WINDOW_EX_STYLE)(uint)PInvoke.GetWindowLongPtr(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE);
+        var next = (style | WINDOW_EX_STYLE.WS_EX_TOOLWINDOW) & ~WINDOW_EX_STYLE.WS_EX_APPWINDOW;
+        if (next != style)
+        {
+            PInvoke.SetWindowLongPtr(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE, (nint)(uint)next);
+            PInvoke.SetWindowPos(
+                hwnd,
+                HWND.Null,
+                0,
+                0,
+                0,
+                0,
+                SET_WINDOW_POS_FLAGS.SWP_NOMOVE
+                | SET_WINDOW_POS_FLAGS.SWP_NOSIZE
+                | SET_WINDOW_POS_FLAGS.SWP_NOZORDER
+                | SET_WINDOW_POS_FLAGS.SWP_NOACTIVATE
+                | SET_WINDOW_POS_FLAGS.SWP_FRAMECHANGED);
+        }
+    }
 
     /// <summary>
     /// 让窗口的客户区正好盖住 target（屏幕物理像素）：WinUI 去掉边框和标题栏后仍保留一圈细框（WS_DLGFRAME），

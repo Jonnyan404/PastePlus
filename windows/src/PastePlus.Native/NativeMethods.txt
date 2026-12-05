@@ -89,6 +89,8 @@ WindowFromPoint
 GetAncestor
 GetWindowLongPtr
 SetWindowLongPtr
+SetWindowPos
+SET_WINDOW_POS_FLAGS
 SetLayeredWindowAttributes
 WINDOW_EX_STYLE
 GetCursorPos

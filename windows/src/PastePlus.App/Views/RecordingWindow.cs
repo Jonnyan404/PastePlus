@@ -126,7 +126,7 @@ internal sealed class RecordingWindow : Window
         presenter.IsAlwaysOnTop = true;
         presenter.IsResizable = false;
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false;
+        WindowChrome.HideFromSwitchers(this);
         var hwnd = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
         FloatingWindow.Prepare(this);
         CaptureExclusion.Exclude(hwnd);
@@ -416,7 +416,7 @@ internal sealed class CountdownWindow : Window
         presenter.IsAlwaysOnTop = true;
         presenter.IsResizable = false;
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false;
+        WindowChrome.HideFromSwitchers(this);
         var hwnd = Win32Interop.GetWindowFromWindowId(AppWindow.Id);
         FloatingWindow.Prepare(this);
         CaptureExclusion.Exclude(hwnd);

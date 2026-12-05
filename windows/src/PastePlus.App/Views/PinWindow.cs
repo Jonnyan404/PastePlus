@@ -140,7 +140,7 @@ internal sealed class PinWindow : Window
         presenter.IsResizable = false;
         presenter.IsAlwaysOnTop = true;
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false;
+        WindowChrome.HideFromSwitchers(this);
         // 透明分层窗口 + 裁掉 WinUI 留下的 3px 细框，钉图边缘不再有一圈白边。
         FloatingWindow.Prepare(this);
 

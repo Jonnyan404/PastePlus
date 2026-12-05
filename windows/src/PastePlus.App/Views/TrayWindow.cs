@@ -104,7 +104,7 @@ internal sealed class TrayWindow : Window
         presenter.IsResizable = false;
         presenter.IsAlwaysOnTop = true;
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false;
+        WindowChrome.HideFromSwitchers(this);
         WindowHelper.UseRoundedCorners(Hwnd);
         _activated = (_, args) =>
         {

@@ -81,7 +81,7 @@ internal sealed class FolderGridWindow : Window
         presenter.IsMinimizable = false;
         presenter.IsAlwaysOnTop = true;
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false;
+        WindowChrome.HideFromSwitchers(this);
         WindowHelper.UseRoundedCorners(Hwnd);
 
         _closing = (_, args) =>

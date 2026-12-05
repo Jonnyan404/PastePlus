@@ -28,7 +28,7 @@ internal sealed class CaptureHost : Window
         presenter.IsResizable = false;
         presenter.IsAlwaysOnTop = true;
         AppWindow.SetPresenter(presenter);
-        AppWindow.IsShownInSwitchers = false;
+        WindowChrome.HideFromSwitchers(this);
         // Alt+F4 等关闭操作交给当前的截图会话处理（结束截图），宿主本身留着复用。
         _closing = (_, args) =>
         {
