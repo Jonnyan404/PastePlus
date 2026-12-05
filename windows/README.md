@@ -3,7 +3,7 @@
 PastePlus 的 Windows 原生版本，使用 **C# 13 + .NET 10 + WinUI 3 Native AOT**（纯代码构建界面，无 XAML、无 Electron）。
 设计方案与版本路线见 [`docs/superpowers/specs/2026-10-31-windows-csharp-architecture-design.md`](../docs/superpowers/specs/2026-10-31-windows-csharp-architecture-design.md)，界面设计规范见 [DESIGN.md](DESIGN.md)，AI/协作约定见 [AGENTS.md](AGENTS.md)，与 macOS 对齐情况见 [PARITY.md](PARITY.md)。
 
-当前版本 **v0.14.4**（Windows 10 19041+ / Windows 11 x64）：支持中英双语（默认跟随系统，设置页可实时切换）、6 套主题配色与表面不透明度调节、标准卡片栏 / 透明晾衣架 / 跟随光标三种历史形态、收藏夹与收集模式、截图标注与滚动长截图、原生 OCR 与可选翻译、MP4/GIF 区域录屏（含系统声音 + 麦克风混轨与自动运镜）、屏幕钉图、10 布局拼图以及本地待办 / 二维码工作台。
+当前版本 **v0.15.0**（Windows 10 19041+ / Windows 11 x64）：支持中英双语（默认跟随系统，设置页可实时切换）、6 套主题配色与表面不透明度调节、标准卡片栏 / 透明晾衣架 / 跟随光标三种历史形态、收藏夹与收集模式、截图标注与滚动长截图、原生 OCR 与可选翻译、MP4/GIF 区域录屏（含系统声音 + 麦克风混轨与自动运镜）、屏幕钉图、10 布局拼图以及本地待办 / 二维码工作台。
 
 ---
 

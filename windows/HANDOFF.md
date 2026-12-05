@@ -49,7 +49,7 @@
     - `AppWindow.IsShownInSwitchers = false` 在 Windows 11 23H2（22631）等系统上抛出 `NotImplementedException`（`E_NOTIMPL` / `SetShownInSwitchers failed.`），导致启动或打开浮窗直接崩溃退出。
     - 在 `WindowHelper.HideFromSwitchers` 新增 Win32 降级实现（加上 `WS_EX_TOOLWINDOW`、移除 `WS_EX_APPWINDOW` 并调用 `SetWindowPos(..., SWP_FRAMECHANGED)`），在 `WindowChrome.HideFromSwitchers` 统一捕获异常并缓存降级状态，替换 `HistoryWindow` / `TrayWindow` / `FolderGridWindow` / `CaptureHost` / `PinWindow` / `RecordingWindow`（含倒计时窗）/ `ScrollingCaptureWindow`（含预览窗）共 9 处调用。
     - **验证状态**：macOS 上 `bash windows/scripts/check-on-mac.sh` 通过，已触发 GitHub Actions Windows x64 打包与冒烟测试；Windows 11 23H2（22631）实机启动/切窗验收待用户复测确认。
-11. **自定义历史面板 7 标签栏与待办快捷键路由（分支 `feat/custom-history-tabs`，已合并 `main`）**：
+11. **自定义历史面板 7 标签栏与待办快捷键路由（分支 `feat/custom-history-tabs`，已合并 `main` 并发布 `windows-v0.15.0` / build 27）**：
     - 统一 7 项标签枚举 `HistoryTab`（`All` / `Favorites` / `Text` / `Link` / `Image` / `Todos` / `QrCodes`）与不可变配置 `HistoryTabSettings`（顺序、隐藏、至少保留一项、快捷键位映射与 `lastHistoryTab` 持久化）；卡片栏、晾衣架、跟随光标与托盘面板共用配置并跨窗同步 `lastHistoryTab`（750ms 防抖落盘 + 退出 flush）。
     - `HistoryWindow` 补齐 `TodoCard` / `QrCard` 与 macOS 统一（二维码卡片图片存在性检查移至后台线程预计算），移除旧版硬编码「文件」标签（文件记录仍可在「全部」「收藏」中查看）；`TrayWindow` 补齐「全部」「链接」标签、静默清空搜索防重复刷新，并支持 `Ctrl+1–7` / `Tab` 按可见顺序切换。
     - 「设置 › 通用 › 历史面板标签栏」提供实时胶囊预览、拖拽与上下按钮排序、显隐开关（最后一项禁关）、隐藏「待办」自动关闭提示与「在历史面板中打开待办」（`openTodoInHistoryPanel`）联动开关，「快捷键」页同步展示该开关与 `Tab / Ctrl+1–7` 提示。
