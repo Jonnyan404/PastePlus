@@ -1,0 +1,85 @@
+name: macOS Universal DMG
+
+# 自用 fork：上游 macOS 发行包是 arm64-only（dmg 里的 Mach-O 只有 arm64 切片），
+# Intel Mac 上无法运行（bad CPU type in executable）。这里交叉编译出 arm64 + x86_64
+# 双切片，打 ad-hoc 签名的 dmg 供自用。
+#
+# 注意：没有 Developer ID 证书，所以不签名、不公证；下载后需自行
+# `xattr -dr com.apple.quarantine /Applications/PastePlus.app`（或右键 → 打开）。
+# 也不注入官方 Sparkle 更新源（Scripts/build-app.sh --adhoc 会跳过），不会被“更新”成 arm64 官方包。
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (macos-15 / macos-15-arm64 / macos-26)"
+        type: string
+        default: macos-15
+      swift_args:
+        description: "Extra SwiftPM args"
+        type: string
+        default: "--arch arm64 --arch x86_64"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          uname -m
+          swift --version
+          xcodebuild -version
+          xcrun --show-sdk-version
+
+      - name: Resolve packages
+        run: swift package resolve
+
+      - name: Build universal .app (ad-hoc)
+        env:
+          PASTEPLUS_SWIFT_ARGS: ${{ inputs.swift_args }}
+        run: Scripts/build-app.sh --adhoc
+
+      - name: Verify package
+        run: |
+          set -euo pipefail
+          APP="dist/PastePlus.app"
+          BIN="$APP/Contents/MacOS/PastePlus"
+          file "$BIN"
+          ARCHS="$(lipo -archs "$BIN")"
+          echo "archs=$ARCHS"
+          case "$ARCHS" in
+            *arm64*x86_64*|*x86_64*arm64*) ;;
+            *) echo "::error::binary is not universal: $ARCHS"; exit 1 ;;
+          esac
+          codesign -dvv "$APP" 2>&1 | grep -E "Identifier|Signature|TeamIdentifier|flags" || true
+          codesign --verify --deep --strict "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+
+      - name: Package DMG
+        run: |
+          set -euo pipefail
+          APP="dist/PastePlus.app"
+          VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+          BUILD="$(plutil -extract CFBundleVersion raw "$APP/Contents/Info.plist")"
+          STAGE="$(mktemp -d)"
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          OUT="dist/PastePlus-${VERSION}-${BUILD}-universal.dmg"
+          hdiutil create -volname "PastePlus" -srcfolder "$STAGE" -ov -format UDZO "$OUT"
+          shasum -a 256 "$OUT" | tee "${OUT}.sha256"
+          echo "DMG=${OUT}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PastePlus-universal-dmg-${{ github.run_id }}
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14

@@ -71,6 +71,32 @@ else
     # 独立 App 无需向外导出 PastePlusCore 等静态库符号，收敛导出表（约省 252 KB 未压缩 / 116 KB 压缩）。
     SWIFT_BUILD_ARGS=(-c release -Xlinker -exported_symbol -Xlinker _main)
 fi
+# 透传额外的 SwiftPM 参数，用于构建 universal 包
+# （`.github/workflows/macos-universal.yml` 传 `--arch arm64 --arch x86_64`）。
+# 不设这个变量时，参数与原来完全一致，行为不变。
+#
+# 多架构构建时 SwiftPM 6.2 会把 `-Xlinker` 的值直接交给 clang，于是
+# `-exported_symbol` / `_main` 变成非法参数，链接直接失败：
+#   clang: error: unknown argument: '-exported_symbol'
+#   clang: error: no such file or directory: '_main'
+# 这一对只用于收敛导出表（约省 252 KB 未压缩 / 116 KB 压缩），所以多架构构建时丢掉。
+if [[ -n "${PASTEPLUS_SWIFT_ARGS:-}" ]]; then
+    read -r -a EXTRA_SWIFT_ARGS <<< "$PASTEPLUS_SWIFT_ARGS"
+    FILTERED_SWIFT_ARGS=()
+    SKIP_LINKER_VALUE=0
+    for ARG in "${SWIFT_BUILD_ARGS[@]}"; do
+        if [[ "$SKIP_LINKER_VALUE" == 1 ]]; then
+            SKIP_LINKER_VALUE=0
+            continue
+        fi
+        if [[ "$ARG" == "-Xlinker" ]]; then
+            SKIP_LINKER_VALUE=1
+            continue
+        fi
+        FILTERED_SWIFT_ARGS+=("$ARG")
+    done
+    SWIFT_BUILD_ARGS=("${FILTERED_SWIFT_ARGS[@]}" "${EXTRA_SWIFT_ARGS[@]}")
+fi
 VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
 BUILD_NUMBER="$(tr -d '[:space:]' < "$ROOT_DIR/BUILD_NUMBER")"
 DIST_DIR="$ROOT_DIR/dist"
