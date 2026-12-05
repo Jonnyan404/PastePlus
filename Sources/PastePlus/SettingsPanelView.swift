@@ -10,6 +10,7 @@ struct SettingsPanelView: View {
     @ObservedObject var updates: UpdateManager
     @ObservedObject private var theme = PanelThemeController.shared
     @ObservedObject private var backdropStore = PanelBackdropImageStore.shared
+    @ObservedObject private var soundManager = SoundFeedbackManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var historyHotKey: HotKey = .historyDefault
@@ -53,7 +54,6 @@ struct SettingsPanelView: View {
     @State private var diagnosticsSucceeded = false
     @State private var isApplyingHotKeyAssignment = false
     @State private var microphoneDenied = false
-    @State private var soundCatalog: SoundFeedbackCatalog = .empty
     @State private var soundVolumeDraft: Double = SoundFeedbackSettings.defaultVolume
     @State private var isEditingSoundVolume = false
 
@@ -89,24 +89,34 @@ struct SettingsPanelView: View {
             previousScreenshotRegionHotKey = appState.settings.previousScreenshotRegionHotKey
             nextScreenshotRegionHotKey = appState.settings.nextScreenshotRegionHotKey
             historyDraft = appState.settings.historyLimits
-            soundCatalog = SoundFeedbackManager.shared.loadCatalog()
+            if selectedSection == .general {
+                soundManager.reloadCatalog()
+            }
             soundVolumeDraft = appState.settings.soundFeedback.volume
             appState.refreshLaunchAtLoginStatus()
             refreshAccessibilityStatus()
             refreshScreenCaptureStatus()
         }
-        .onChange(of: selectedSection) {
-            if selectedSection == .general {
-                soundCatalog = SoundFeedbackManager.shared.loadCatalog()
+        .onDisappear {
+            SoundFeedbackManager.shared.stopAudition()
+            commitSoundVolumeIfNeeded()
+        }
+        .onChange(of: selectedSection) { oldSection, newSection in
+            if oldSection == .general && newSection != .general {
+                SoundFeedbackManager.shared.stopAudition()
+                commitSoundVolumeIfNeeded()
+            }
+            if newSection == .general {
+                soundManager.reloadCatalog()
                 if !isEditingSoundVolume {
                     soundVolumeDraft = appState.settings.soundFeedback.volume
                 }
             }
-            if selectedSection == .permissions || selectedSection == .diagnostics {
+            if newSection == .permissions || newSection == .diagnostics {
                 refreshAccessibilityStatus()
                 refreshScreenCaptureStatus()
             }
-            if selectedSection == .diagnostics {
+            if newSection == .diagnostics {
                 DiagnosticLogger.info(
                     .permission,
                     "status ax=\(accessibilityGranted) screen=\(screenCaptureGranted)"
@@ -116,6 +126,13 @@ struct SettingsPanelView: View {
         .onChange(of: appState.settings.soundFeedback.volume) { _, newValue in
             if !isEditingSoundVolume {
                 soundVolumeDraft = newValue
+            }
+        }
+        .onChange(of: soundVolumeDraft) { _, newValue in
+            if !isEditingSoundVolume, abs(appState.settings.soundFeedback.volume - newValue) > 0.0001 {
+                appState.updateSettings {
+                    $0.soundFeedback.volume = newValue
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -576,6 +593,7 @@ struct SettingsPanelView: View {
 
     private var soundFeedbackSettingsGroup: some View {
         let soundSettings = appState.settings.soundFeedback
+        let catalog = soundManager.catalog
         return SettingsGroup(
             title: L("操作音效", "Sound Feedback"),
             help: L(
@@ -597,10 +615,7 @@ struct SettingsPanelView: View {
                         onEditingChanged: { editing in
                             isEditingSoundVolume = editing
                             if !editing {
-                                let committed = soundVolumeDraft
-                                appState.updateSettings {
-                                    $0.soundFeedback.volume = committed
-                                }
+                                commitSoundVolumeIfNeeded()
                             }
                         }
                     )
@@ -624,29 +639,29 @@ struct SettingsPanelView: View {
                             Text(L("无（静音）", "None (Silent)"))
                                 .tag(SoundChoice.none)
 
-                            if !soundCatalog.contains(currentChoice) {
+                            if !catalog.contains(currentChoice) {
                                 Divider()
-                                Text(fallbackSoundChoiceTitle(currentChoice))
+                                Text(fallbackSoundChoiceTitle(currentChoice, catalog: catalog))
                                     .tag(currentChoice)
                             }
 
-                            if !soundCatalog.coreAudioSounds.isEmpty || !soundCatalog.systemSounds.isEmpty {
+                            if !catalog.coreAudioSounds.isEmpty || !catalog.systemSounds.isEmpty {
                                 Section(L("系统内置", "Built-in System")) {
-                                    ForEach(soundCatalog.coreAudioSounds, id: \.fileName) { entry in
+                                    ForEach(catalog.coreAudioSounds, id: \.fileName) { entry in
                                         Text(entry.displayName)
                                             .tag(entry.choice)
                                     }
-                                    ForEach(soundCatalog.systemSounds, id: \.self) { name in
+                                    ForEach(catalog.systemSounds, id: \.self) { name in
                                         Text(name)
                                             .tag(SoundChoice.system(name: name))
                                     }
                                 }
                             }
 
-                            if !soundCatalog.userSounds.isEmpty {
+                            if !catalog.userSounds.isEmpty {
                                 Section(L("用户音效", "User Sounds")) {
-                                    ForEach(soundCatalog.userSounds, id: \.self) { fileName in
-                                        Text(userSoundDisplayName(fileName))
+                                    ForEach(catalog.userSounds, id: \.self) { fileName in
+                                        Text(catalog.displayName(forUserSound: fileName))
                                             .tag(SoundChoice.userSound(fileName: fileName))
                                     }
                                 }
@@ -666,7 +681,7 @@ struct SettingsPanelView: View {
                             Image(appSymbol: "speaker.wave.2", pointSize: 12)
                         }
                         .buttonStyle(IconOnlyButtonStyle())
-                        .disabled(currentChoice == .none)
+                        .disabled(currentChoice == .none || soundVolumeDraft <= 0.001)
                         .help(L("试听当前音效", "Preview Sound"))
                         .accessibilityLabel(L("试听 \(event.title)", "Preview \(event.title)"))
                     }
@@ -703,6 +718,15 @@ struct SettingsPanelView: View {
         }
     }
 
+    private func commitSoundVolumeIfNeeded() {
+        isEditingSoundVolume = false
+        let committed = soundVolumeDraft
+        guard abs(appState.settings.soundFeedback.volume - committed) > 0.0001 else { return }
+        appState.updateSettings {
+            $0.soundFeedback.volume = committed
+        }
+    }
+
     private var soundFeedbackEnabledBinding: Binding<Bool> {
         Binding(
             get: { appState.settings.soundFeedback.isEnabled },
@@ -723,12 +747,7 @@ struct SettingsPanelView: View {
         )
     }
 
-    private func userSoundDisplayName(_ fileName: String) -> String {
-        let base = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
-        return base.isEmpty ? fileName : base
-    }
-
-    private func fallbackSoundChoiceTitle(_ choice: SoundChoice) -> String {
+    private func fallbackSoundChoiceTitle(_ choice: SoundChoice, catalog: SoundFeedbackCatalog) -> String {
         switch choice {
         case .none:
             return L("无（静音）", "None (Silent)")
@@ -738,7 +757,7 @@ struct SettingsPanelView: View {
             let base = SoundFeedbackCatalogSpec.coreAudioEntry(for: fileName)?.displayName ?? fileName
             return L("\(base)（不可用）", "\(base) (Unavailable)")
         case let .userSound(fileName):
-            let base = userSoundDisplayName(fileName)
+            let base = catalog.displayName(forUserSound: fileName)
             return L("\(base)（不可用）", "\(base) (Unavailable)")
         }
     }

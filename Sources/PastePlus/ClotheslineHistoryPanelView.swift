@@ -140,11 +140,16 @@ struct ClotheslineHistoryPanelView: View {
         .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.feedback)
         .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: appState.clipboardFeedback)
         .onAppear {
-            model.rebuildDisplayedRecords()
-            model.requestDatabasePage()
-            if model.selectedItemID == nil {
-                model.selectFirstRecord()
+            if let pendingTab = appState.consumePendingHistoryTab() {
+                model.resumeForPresentation(requestedTab: pendingTab)
+            } else {
+                model.rebuildDisplayedRecords()
+                model.requestDatabasePage()
+                if model.selectedItemID == nil {
+                    model.selectFirstRecord()
+                }
             }
+            appState.rememberHistoryTab(model.selectedFilter)
             // 首次创建时还没有展示换代，搜索框要在这里主动聚焦；下一轮再请求，等它挂进窗口。
             Task { @MainActor in
                 model.searchFocusRequestID &+= 1
@@ -902,6 +907,7 @@ struct ClotheslineHistoryPanelView: View {
         PasteController.paste(record: record, targetApplication: target, source: "clothesline-drop") { result in
             switch result {
             case .pasted:
+                SoundFeedbackManager.shared.play(.clipboardPaste)
                 model.showFeedback(.dragPastedToTarget)
                 onClose()
             case .copiedNoTarget, .activationFailed:

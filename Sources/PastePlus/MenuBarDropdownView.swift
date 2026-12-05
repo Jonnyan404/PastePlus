@@ -52,6 +52,12 @@ struct MenuBarDropdownView: View {
         let query: String
     }
 
+    private struct ActiveLoadKey: Equatable {
+        let isVisible: Bool
+        let tab: HistoryFilter
+        let loadKey: LoadKey
+    }
+
     /// 全部、收藏、文本、链接、图片从数据库分页读取，滚到底部自动加载下一页。
     private enum PagedTab: Hashable, CaseIterable {
         case all
@@ -68,6 +74,7 @@ struct MenuBarDropdownView: View {
         var loadID = UUID()
         var errorMessage: String?
         var reachedLimit = false
+        var loadedKey: LoadKey?
     }
 
     private let pageSize = 40
@@ -95,6 +102,10 @@ struct MenuBarDropdownView: View {
 
     private var visibleTabs: [HistoryFilter] {
         appState.settings.historyTabs.visibleTabs
+    }
+
+    private var currentLoadKey: LoadKey {
+        LoadKey(revision: Int(truncatingIfNeeded: appState.historyRevision), query: appliedQuery)
     }
 
     private func pagedTab(for tab: HistoryFilter) -> PagedTab? {
@@ -167,12 +178,16 @@ struct MenuBarDropdownView: View {
         )
         .appColorScheme()
         .background(KeyboardHandlingView(onKeyDown: handleKey))
-        .task(id: LoadKey(revision: Int(truncatingIfNeeded: appState.historyRevision), query: appliedQuery)) {
-            let tabsToLoad = visibleTabs.compactMap(pagedTab(for:))
-            for tab in tabsToLoad {
-                await loadPage(tab, reset: true)
+        .task(id: ActiveLoadKey(isVisible: isPanelVisible, tab: selectedTab, loadKey: currentLoadKey)) {
+            guard isPanelVisible else { return }
+            let key = currentLoadKey
+            if let paged = pagedTab(for: selectedTab),
+               pages[paged]?.loadedKey != key {
+                await loadPage(paged, reset: true, loadKey: key)
             }
-            folderGrid.reload()
+            if folderGrid.openFolderID != nil {
+                folderGrid.reload()
+            }
         }
         .task(id: searchText) {
             guard !searchText.isEmpty else {
@@ -191,16 +206,15 @@ struct MenuBarDropdownView: View {
             appState.rememberHistoryTab(selectedTab)
             selectedIndex = 0
             folderGrid.close()
-            if let paged = pagedTab(for: selectedTab), pages[paged] == nil {
-                Task { await loadPage(paged, reset: true) }
-            }
         }
         .onChange(of: appState.settings.historyTabs) {
+            let visiblePagedTabs = Set(visibleTabs.compactMap(pagedTab(for:)))
+            for tab in PagedTab.allCases where !visiblePagedTabs.contains(tab) {
+                pages.removeValue(forKey: tab)
+            }
             let resolved = appState.settings.historyTabs.resolvedTab(for: selectedTab)
             if selectedTab != resolved {
                 selectedTab = resolved
-            } else if let paged = pagedTab(for: selectedTab), pages[paged] == nil {
-                Task { await loadPage(paged, reset: true) }
             }
         }
         .onAppear(perform: configureFolderGrid)
@@ -956,9 +970,10 @@ struct MenuBarDropdownView: View {
     }
 
     /// 重新加载第一页或追加下一页。新一轮请求使旧请求失效，追加结果按 ID 去重。
-    private func loadPage(_ tab: PagedTab, reset: Bool) async {
+    private func loadPage(_ tab: PagedTab, reset: Bool, loadKey: LoadKey? = nil) async {
         let state = pages[tab] ?? PagedRecords()
         guard reset || (!state.isLoading && state.cursor != nil) else { return }
+        let targetKey = loadKey ?? currentLoadKey
         let loadID = UUID()
         var loading = state
         loading.loadID = loadID
@@ -972,6 +987,7 @@ struct MenuBarDropdownView: View {
             guard !Task.isCancelled, var current = pages[tab], current.loadID == loadID else { return }
             if reset {
                 current.records = page.records
+                current.loadedKey = targetKey
             } else {
                 let existingIDs = Set(current.records.map(\.id))
                 current.records.append(contentsOf: page.records.filter { !existingIDs.contains($0.id) })
@@ -1005,7 +1021,7 @@ struct MenuBarDropdownView: View {
                 Text(message)
                     .foregroundStyle(PanelDesign.danger)
                 Button(L("重试", "Retry")) {
-                    Task { await loadPage(tab, reset: state.records.isEmpty) }
+                    Task { await loadPage(tab, reset: state.records.isEmpty, loadKey: currentLoadKey) }
                 }
                 .disabled(state.isLoading)
             }

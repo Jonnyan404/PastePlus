@@ -1,3 +1,4 @@
+import AppKit
 import PastePlusCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -98,6 +99,18 @@ struct HistoryTabsSettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+        }
+        .task(id: draggedTab) {
+            guard draggedTab != nil else { return }
+            // Wait until the drag tracking loop finishes, then clear if no drop occurred.
+            while !Task.isCancelled, draggedTab != nil {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, draggedTab != nil else { return }
+                if NSEvent.pressedMouseButtons == 0 {
+                    draggedTab = nil
+                    return
+                }
+            }
         }
         .onDisappear {
             autoDisabledNoticeTask?.cancel()

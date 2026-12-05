@@ -150,11 +150,16 @@ struct HistoryPanelView: View {
         .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: model.feedback)
         .animation(reduceMotion ? nil : PanelDesign.panelAnimation, value: appState.clipboardFeedback)
         .onAppear {
-            model.rebuildDisplayedRecords()
-            model.requestDatabasePage()
-            if model.selectedItemID == nil {
-                model.selectFirstRecord()
+            if let pendingTab = appState.consumePendingHistoryTab() {
+                model.resetForPresentation(requestedTab: pendingTab)
+            } else {
+                model.rebuildDisplayedRecords()
+                model.requestDatabasePage()
+                if model.selectedItemID == nil {
+                    model.selectFirstRecord()
+                }
             }
+            appState.rememberHistoryTab(model.selectedFilter)
         }
         .onChange(of: appState.historyPresentationID) {
             model.resetForPresentation(requestedTab: appState.consumePendingHistoryTab())

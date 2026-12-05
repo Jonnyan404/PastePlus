@@ -92,7 +92,8 @@ final class HistoryPanelViewModel: ObservableObject {
         onAutoHideSuspensionChange: @escaping (Bool) -> Void = { _ in }
     ) {
         self.appState = appState
-        let initialFilter = appState.currentResolvedHistoryTab
+        let initialTab = appState.consumePendingHistoryTab() ?? appState.lastHistoryTab
+        let initialFilter = appState.settings.historyTabs.resolvedTab(for: initialTab)
         self.selectedFilter = initialFilter
         self.displayedFilter = initialFilter
         self.onPaste = onPaste

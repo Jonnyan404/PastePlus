@@ -199,6 +199,7 @@ struct PastePlusCoreBehaviorTests {
         soundFeedbackFallbackResolutionCooldownAndChangeDetection()
         try historyTabSettingsNormalizeReorderAndNavigate()
         try historyTabSettingsPersistenceAndTodoShortcutRouting()
+        try combinedSoundFeedbackAndHistoryTabsPersistence()
         #if PASTEPLUS_DEBUG_TOOLS
         launchOptionsParsingAndSafetyGuards()
         debugDataDirectoryPolicyProtectsProductionData()
@@ -8361,5 +8362,58 @@ extension PastePlusCoreBehaviorTests {
             ),
             .hideHistoryPanel
         )
+    }
+
+    static func combinedSoundFeedbackAndHistoryTabsPersistence() throws {
+        // Legacy JSON missing both soundFeedback and historyTabs fields decodes safely to defaults.
+        let legacyJSON = Data(#"{"theme":"dark","autoHidePanels":false}"#.utf8)
+        let legacyDecoded = try JSONDecoder().decode(PersistentSettings.self, from: legacyJSON)
+        let legacyDomain = legacyDecoded.domainSettings
+        expectEqual(legacyDomain.soundFeedback, .default)
+        expectEqual(legacyDomain.historyTabs, .default)
+        expectEqual(legacyDomain.openTodoInHistoryPanel, false)
+        expectEqual(legacyDomain.lastHistoryTab, nil)
+
+        // Combined encode/decode round-trip with custom soundFeedback + historyTabs + openTodoInHistoryPanel + lastHistoryTab.
+        var customSound = SoundFeedbackSettings(
+            isEnabled: true,
+            volume: 0.72,
+            eventSounds: SoundFeedbackSettings.defaultEventSounds()
+        )
+        customSound.setChoice(.userSound(fileName: "click.wav"), for: .clipboardCopy)
+        customSound.setChoice(.none, for: .clipboardPaste)
+        customSound.setChoice(.system(name: "Pop"), for: .screenshotComplete)
+
+        let customTabs = HistoryTabSettings(
+            order: [.favorites, .todos, .all, .text, .link, .image, .qrCodes],
+            hidden: [.link, .qrCodes]
+        )
+
+        let original = AppSettings(
+            soundFeedback: customSound,
+            historyTabs: customTabs,
+            openTodoInHistoryPanel: true,
+            lastHistoryTab: .todos
+        )
+
+        let encoded = try JSONEncoder().encode(PersistentSettings(settings: original))
+        let roundTripped = try JSONDecoder().decode(PersistentSettings.self, from: encoded).domainSettings
+        expectEqual(roundTripped.soundFeedback, customSound)
+        expectEqual(roundTripped.historyTabs, customTabs)
+        expectEqual(roundTripped.openTodoInHistoryPanel, true)
+        expectEqual(roundTripped.lastHistoryTab, .todos)
+
+        // AppSettingsChange tracks soundFeedback and historyTabs independently without cross-triggering.
+        var soundOnly = original
+        soundOnly.soundFeedback.volume = 0.4
+        let soundChange = AppSettingsChange(previous: original, next: soundOnly)
+        expectTrue(soundChange.soundFeedbackChanged)
+        expectFalse(soundChange.historyTabsChanged)
+
+        var tabsOnly = original
+        tabsOnly.historyTabs = original.historyTabs.settingVisible(.image, false)
+        let tabsChange = AppSettingsChange(previous: original, next: tabsOnly)
+        expectFalse(tabsChange.soundFeedbackChanged)
+        expectTrue(tabsChange.historyTabsChanged)
     }
 }

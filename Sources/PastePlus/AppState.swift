@@ -48,7 +48,7 @@ final class AppState: ObservableObject {
     /// Short-lived clipboard ingestion feedback; persistence health stays in `persistenceMessage`.
     @Published private(set) var clipboardFeedback: ClipboardIngestionFeedback?
     @Published private(set) var historyPresentationID = 0
-    @Published private(set) var lastHistoryTab: HistoryFilter?
+    private(set) var lastHistoryTab: HistoryFilter?
     private(set) var pendingHistoryTab: HistoryFilter?
     @Published private(set) var historyTabRequestID = 0
     private(set) var requestedHistoryTab: HistoryFilter?
@@ -159,6 +159,12 @@ final class AppState: ObservableObject {
         Task { await refreshGroups() }
     }
 
+    private var settingsForPersistence: AppSettings {
+        var snapshot = settings
+        snapshot.lastHistoryTab = lastHistoryTab
+        return snapshot
+    }
+
     @discardableResult
     func save() -> Bool {
         settingsSaveTask?.cancel()
@@ -170,7 +176,7 @@ final class AppState: ObservableObject {
             return false
         }
         do {
-            try databasePersistence.saveSettings(settings)
+            try databasePersistence.saveSettings(settingsForPersistence)
             return true
         } catch {
             persistenceMessage = L("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)")
@@ -382,9 +388,8 @@ final class AppState: ObservableObject {
     }
 
     func rememberHistoryTab(_ tab: HistoryFilter) {
-        guard lastHistoryTab != tab || settings.lastHistoryTab != tab else { return }
+        guard lastHistoryTab != tab else { return }
         lastHistoryTab = tab
-        settings.lastHistoryTab = tab
         if persistenceWritesAllowed {
             scheduleSettingsSave()
         }
@@ -680,6 +685,7 @@ final class AppState: ObservableObject {
         }
         let previous = settings
         var next = settings
+        next.lastHistoryTab = lastHistoryTab
         update(&next)
         guard let validatedLimits = try? next.historyLimits.validated() else {
             persistenceMessage = L("历史预算参数无效，未应用本次修改。", "Invalid history budget parameters; changes were not applied.")
@@ -692,6 +698,8 @@ final class AppState: ObservableObject {
             let clamped = next.historyTabs.resolvedTab(for: currentLastTab)
             lastHistoryTab = clamped
             next.lastHistoryTab = clamped
+        } else {
+            next.lastHistoryTab = lastHistoryTab
         }
         // Apply theme and language before publishing so SwiftUI bodies read the new state.
         if previous.theme != next.theme || previous.themeSurfaceSolidity != next.themeSurfaceSolidity {
@@ -756,6 +764,7 @@ final class AppState: ObservableObject {
             let previous = settings
             var next = settings
             next.historyLimits = validated
+            next.lastHistoryTab = lastHistoryTab
             let cleanup = try await databasePersistence.applyHistoryLimits(next, expectedRevision: expectedRevision)
             settings = next
             if cleanup.recordCount > 0 { historyRevision &+= 1 }
@@ -916,7 +925,7 @@ final class AppState: ObservableObject {
                   self.settingsSaveID == saveID,
                   self.persistenceWritesAllowed else { return }
             do {
-                try self.databasePersistence.saveSettings(self.settings)
+                try self.databasePersistence.saveSettings(self.settingsForPersistence)
             } catch {
                 guard self.settingsSaveID == saveID else { return }
                 self.persistenceMessage = L("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)")

@@ -106,8 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.hotKeyManager?.update(assignments) ?? false
             }
         }
-        SoundFeedbackManager.shared.updateSettings(appState.settings.soundFeedback)
-        appState.onSettingsChanged = { [weak self] change, settings in
+        appState.onSettingsChanged = { [weak self] change, _ in
             if change.autoHideChanged {
                 self?.applyAutoHideSetting()
             }
@@ -123,9 +122,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if change.panelPlacementChanged {
                 self?.applyPanelPlacementSettings()
-            }
-            if change.soundFeedbackChanged {
-                SoundFeedbackManager.shared.updateSettings(settings.soundFeedback)
             }
         }
         #if PASTEPLUS_DEBUG_TOOLS

@@ -6,6 +6,29 @@ struct SoundFeedbackCatalog: Equatable, Sendable {
     let systemSounds: [String]
     let coreAudioSounds: [CoreAudioSoundEntry]
     let userSounds: [String]
+    private let collidingUserSoundStems: Set<String>
+
+    init(
+        systemSounds: [String],
+        coreAudioSounds: [CoreAudioSoundEntry],
+        userSounds: [String]
+    ) {
+        self.systemSounds = systemSounds
+        self.coreAudioSounds = coreAudioSounds
+        self.userSounds = userSounds
+
+        var stemCounts: [String: Int] = [:]
+        for fileName in userSounds {
+            let stem = URL(fileURLWithPath: fileName)
+                .deletingPathExtension()
+                .lastPathComponent
+                .lowercased()
+            if !stem.isEmpty {
+                stemCounts[stem, default: 0] += 1
+            }
+        }
+        self.collidingUserSoundStems = Set(stemCounts.compactMap { $0.value > 1 ? $0.key : nil })
+    }
 
     static let empty = SoundFeedbackCatalog(
         systemSounds: [],
@@ -25,13 +48,24 @@ struct SoundFeedbackCatalog: Equatable, Sendable {
             return userSounds.contains(fileName)
         }
     }
+
+    func displayName(forUserSound fileName: String) -> String {
+        let base = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+        guard !base.isEmpty else { return fileName }
+        if collidingUserSoundStems.contains(base.lowercased()) {
+            return fileName
+        }
+        return base
+    }
 }
 
 @MainActor
-final class SoundFeedbackManager {
+final class SoundFeedbackManager: ObservableObject {
     static let shared = SoundFeedbackManager()
 
     private static let maxTemplateCacheCount = 32
+    private static let maxActiveSounds = 6
+    nonisolated private static let maxUserSoundBytes: Int64 = 10 * 1024 * 1024
 
     private final class PlaybackDelegate: NSObject, NSSoundDelegate, @unchecked Sendable {
         var onFinish: (@Sendable (ObjectIdentifier) -> Void)?
@@ -42,13 +76,17 @@ final class SoundFeedbackManager {
         }
     }
 
+    @Published private(set) var catalog: SoundFeedbackCatalog = .empty
     private(set) var settings: SoundFeedbackSettings = .default
     private(set) var isRecordingSuppressed = false
 
     private var cooldown = SoundFeedbackCooldownTracker()
     private var templateCache: [SoundChoice: NSSound] = [:]
     private var activeSounds: [ObjectIdentifier: NSSound] = [:]
+    private var activeSoundOrder: [ObjectIdentifier] = []
+    private var activeEventSoundIDs: [SoundFeedbackEvent: ObjectIdentifier] = [:]
     private var activeAuditionID: ObjectIdentifier?
+    private var catalogScanTask: Task<Void, Never>?
     private let playbackDelegate = PlaybackDelegate()
 
     private init() {
@@ -60,36 +98,40 @@ final class SoundFeedbackManager {
     }
 
     func updateSettings(_ newSettings: SoundFeedbackSettings) {
-        settings = newSettings.clamped()
+        let clamped = newSettings.clamped()
+        let wasEnabled = settings.isEnabled
+        settings = clamped
+        if wasEnabled && !clamped.isEnabled {
+            stopAudition()
+            stopAllActiveSounds()
+            templateCache.removeAll(keepingCapacity: false)
+        }
     }
 
     func setRecordingSuppressed(_ suppressed: Bool) {
         isRecordingSuppressed = suppressed
     }
 
-    func loadCatalog() -> SoundFeedbackCatalog {
-        let fileManager = FileManager.default
-
-        let systemSounds = scanSystemSounds(fileManager: fileManager)
-        let coreAudioSounds = SoundFeedbackCatalogSpec.coreAudioWhitelist.filter { entry in
-            let path = coreAudioFilePath(for: entry.fileName)
-            return fileManager.isReadableFile(atPath: path)
+    func reloadCatalog() {
+        catalogScanTask?.cancel()
+        evictUserSoundTemplates()
+        catalogScanTask = Task { @MainActor [weak self] in
+            let scanned = await Task.detached(priority: .userInitiated) {
+                Self.scanCatalog()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.evictUserSoundTemplates()
+            self.catalog = scanned
+            self.catalogScanTask = nil
         }
-        let userSounds = scanUserSounds(fileManager: fileManager)
+    }
 
-        let validUserSoundSet = Set(userSounds.map { $0.lowercased() })
+    private func evictUserSoundTemplates() {
         for key in Array(templateCache.keys) {
-            if case let .userSound(fileName) = key,
-               !validUserSoundSet.contains(fileName.lowercased()) {
+            if case .userSound = key {
                 templateCache.removeValue(forKey: key)
             }
         }
-
-        return SoundFeedbackCatalog(
-            systemSounds: systemSounds,
-            coreAudioSounds: coreAudioSounds,
-            userSounds: userSounds
-        )
     }
 
     @discardableResult
@@ -118,7 +160,7 @@ final class SoundFeedbackManager {
             return false
         }
 
-        guard startPlayback(template: template, volume: volume, isAudition: false) else {
+        guard startPlayback(template: template, volume: volume, event: event, isAudition: false) else {
             DiagnosticLogger.info(
                 .settings,
                 "sound feedback skipped event=\(event.rawValue) reason=playFailed"
@@ -148,7 +190,7 @@ final class SoundFeedbackManager {
             return
         }
 
-        if !startPlayback(template: template, volume: clampedVolume, isAudition: true) {
+        if !startPlayback(template: template, volume: clampedVolume, event: nil, isAudition: true) {
             DiagnosticLogger.info(
                 .settings,
                 "sound audition skipped reason=playFailed"
@@ -158,14 +200,46 @@ final class SoundFeedbackManager {
 
     func stopAudition() {
         guard let id = activeAuditionID else { return }
+        stopSound(id: id)
+    }
+
+    private func stopAllActiveSounds() {
+        let ids = Array(activeSounds.keys)
+        for id in ids {
+            stopSound(id: id)
+        }
+        activeSoundOrder.removeAll()
+        activeEventSoundIDs.removeAll()
         activeAuditionID = nil
+    }
+
+    private func stopSound(id: ObjectIdentifier) {
+        activeSoundOrder.removeAll { $0 == id }
+        if activeAuditionID == id {
+            activeAuditionID = nil
+        }
+        for (event, eventID) in activeEventSoundIDs where eventID == id {
+            activeEventSoundIDs.removeValue(forKey: event)
+        }
         if let sound = activeSounds.removeValue(forKey: id) {
             sound.delegate = nil
             sound.stop()
         }
     }
 
-    private func startPlayback(template: NSSound, volume: Double, isAudition: Bool) -> Bool {
+    private func startPlayback(
+        template: NSSound,
+        volume: Double,
+        event: SoundFeedbackEvent?,
+        isAudition: Bool
+    ) -> Bool {
+        if let event, let existingID = activeEventSoundIDs[event] {
+            stopSound(id: existingID)
+        }
+        while activeSoundOrder.count >= Self.maxActiveSounds, let oldestID = activeSoundOrder.first {
+            stopSound(id: oldestID)
+        }
+
         guard let copy = template.copy() as? NSSound else {
             return false
         }
@@ -173,26 +247,30 @@ final class SoundFeedbackManager {
         copy.delegate = playbackDelegate
         let id = ObjectIdentifier(copy)
         activeSounds[id] = copy
+        activeSoundOrder.append(id)
+        if let event {
+            activeEventSoundIDs[event] = id
+        }
         if isAudition {
             activeAuditionID = id
         }
         guard copy.play() else {
-            copy.delegate = nil
-            activeSounds.removeValue(forKey: id)
-            if activeAuditionID == id {
-                activeAuditionID = nil
-            }
+            stopSound(id: id)
             return false
         }
         return true
     }
 
     private func handleSoundFinished(id: ObjectIdentifier) {
-        if let sound = activeSounds.removeValue(forKey: id) {
-            sound.delegate = nil
-        }
+        activeSoundOrder.removeAll { $0 == id }
         if activeAuditionID == id {
             activeAuditionID = nil
+        }
+        for (event, eventID) in activeEventSoundIDs where eventID == id {
+            activeEventSoundIDs.removeValue(forKey: event)
+        }
+        if let sound = activeSounds.removeValue(forKey: id) {
+            sound.delegate = nil
         }
     }
 
@@ -222,7 +300,7 @@ final class SoundFeedbackManager {
         case let .system(name):
             loaded = loadSystemSound(named: name)
         case let .coreAudioSystem(fileName):
-            let path = coreAudioFilePath(for: fileName)
+            let path = Self.coreAudioFilePath(for: fileName)
             loaded = loadSoundFile(atPath: path)
         case let .userSound(fileName):
             loaded = loadUserSound(fileName: fileName)
@@ -259,36 +337,60 @@ final class SoundFeedbackManager {
               fileName != ".." else {
             return nil
         }
-        let userDir = userSoundsDirectoryURL()
+        let userDir = Self.userSoundsDirectoryURL(fileManager: FileManager.default)
         let userPath = userDir.appendingPathComponent(fileName).path
-        if let sound = loadSoundFile(atPath: userPath) {
+        if let sound = loadSoundFile(atPath: userPath, maxBytes: Self.maxUserSoundBytes) {
             return sound
         }
         let localDir = URL(fileURLWithPath: SoundFeedbackCatalogSpec.localLibrarySoundsDirectoryPath, isDirectory: true)
         let localPath = localDir.appendingPathComponent(fileName).path
-        return loadSoundFile(atPath: localPath)
+        return loadSoundFile(atPath: localPath, maxBytes: Self.maxUserSoundBytes)
     }
 
-    private func loadSoundFile(atPath path: String) -> NSSound? {
-        guard FileManager.default.isReadableFile(atPath: path) else {
+    private func loadSoundFile(atPath path: String, maxBytes: Int64? = nil) -> NSSound? {
+        let fileManager = FileManager.default
+        guard fileManager.isReadableFile(atPath: path) else {
             return nil
+        }
+        if let maxBytes {
+            guard let attributes = try? fileManager.attributesOfItem(atPath: path),
+                  let fileSize = (attributes[.size] as? NSNumber)?.int64Value,
+                  fileSize <= maxBytes else {
+                DiagnosticLogger.warn(.settings, "sound file skipped reason=tooLargeOrUnreadable")
+                return nil
+            }
         }
         return NSSound(contentsOfFile: path, byReference: true)
     }
 
-    private func coreAudioFilePath(for fileName: String) -> String {
+    nonisolated static func scanCatalog() -> SoundFeedbackCatalog {
+        let fileManager = FileManager()
+        let systemSounds = scanSystemSounds(fileManager: fileManager)
+        let coreAudioSounds = SoundFeedbackCatalogSpec.coreAudioWhitelist.filter { entry in
+            let path = coreAudioFilePath(for: entry.fileName)
+            return fileManager.isReadableFile(atPath: path)
+        }
+        let userSounds = scanUserSounds(fileManager: fileManager)
+        return SoundFeedbackCatalog(
+            systemSounds: systemSounds,
+            coreAudioSounds: coreAudioSounds,
+            userSounds: userSounds
+        )
+    }
+
+    nonisolated private static func coreAudioFilePath(for fileName: String) -> String {
         URL(fileURLWithPath: SoundFeedbackCatalogSpec.coreAudioDirectoryPath, isDirectory: true)
             .appendingPathComponent(fileName)
             .path
     }
 
-    private func userSoundsDirectoryURL() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
+    nonisolated private static func userSoundsDirectoryURL(fileManager: FileManager) -> URL {
+        fileManager.homeDirectoryForCurrentUser
             .appendingPathComponent("Library", isDirectory: true)
             .appendingPathComponent("Sounds", isDirectory: true)
     }
 
-    private func scanSystemSounds(fileManager: FileManager) -> [String] {
+    nonisolated private static func scanSystemSounds(fileManager: FileManager) -> [String] {
         let dirURL = URL(fileURLWithPath: SoundFeedbackCatalogSpec.systemSoundsDirectoryPath, isDirectory: true)
         guard let urls = try? fileManager.contentsOfDirectory(
             at: dirURL,
@@ -314,9 +416,9 @@ final class SoundFeedbackManager {
         return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
-    private func scanUserSounds(fileManager: FileManager) -> [String] {
+    nonisolated private static func scanUserSounds(fileManager: FileManager) -> [String] {
         let directories = [
-            userSoundsDirectoryURL(),
+            userSoundsDirectoryURL(fileManager: fileManager),
             URL(fileURLWithPath: SoundFeedbackCatalogSpec.localLibrarySoundsDirectoryPath, isDirectory: true)
         ]
 
@@ -326,7 +428,7 @@ final class SoundFeedbackManager {
         for dirURL in directories {
             guard let urls = try? fileManager.contentsOfDirectory(
                 at: dirURL,
-                includingPropertiesForKeys: [.isRegularFileKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else {
                 continue
@@ -334,7 +436,12 @@ final class SoundFeedbackManager {
             for url in urls {
                 let ext = url.pathExtension.lowercased()
                 guard SoundFeedbackCatalogSpec.supportedExtensions.contains(ext) else { continue }
-                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let fileSize = values.fileSize,
+                      Int64(fileSize) <= maxUserSoundBytes else {
+                    continue
+                }
                 let fileName = url.lastPathComponent
                 guard !fileName.isEmpty else { continue }
                 let key = fileName.lowercased()
