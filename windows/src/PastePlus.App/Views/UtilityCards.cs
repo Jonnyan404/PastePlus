@@ -198,13 +198,23 @@ internal sealed class QrCard : IPanelCard
     private bool _selected;
     private bool _hover;
 
-    public QrCard(QrRecord qr, DateTimeOffset now, Palette palette, bool hanging = false, double scale = 1)
+    public static string ResolveImageFilePath(QrRecord qr) =>
+        Path.Combine(AppPaths.Default.Root, "QRCodes", Path.GetFileName(qr.ImagePath));
+
+    public QrCard(
+        QrRecord qr,
+        string imageFilePath,
+        bool hasImage,
+        DateTimeOffset now,
+        Palette palette,
+        bool hanging = false,
+        double scale = 1)
     {
         Qr = qr;
         _palette = palette;
         _hanging = hanging;
         var effectiveScale = Math.Max(1, scale);
-        ImageFilePath = Path.Combine(AppPaths.Default.Root, "QRCodes", Path.GetFileName(qr.ImagePath));
+        ImageFilePath = imageFilePath;
 
         var tint = palette.QrTint;
         var content = new Grid { Padding = new Thickness(12, hanging ? 10 + ClotheslineLayout.PegClearance - 9 : 10, 12, 10) };
@@ -226,7 +236,7 @@ internal sealed class QrCard : IPanelCard
 
         var body = new StackPanel { Spacing = 6, Margin = new Thickness(0, 4, 0, 4), VerticalAlignment = VerticalAlignment.Center };
         UIElement qrVisual;
-        if (File.Exists(ImageFilePath))
+        if (hasImage)
         {
             var bitmap = new BitmapImage
             {

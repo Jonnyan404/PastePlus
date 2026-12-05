@@ -53,6 +53,7 @@ public sealed partial class HistoryWindow : Window
     private readonly HistoryStore _store;
     private readonly Func<byte[], Task> _copyImage;
     private readonly Func<string, Task> _writeText;
+    private readonly Func<HistoryTab?>? _lastHistoryTab;
     private readonly EventHandler _foregroundChanged;
     private bool _trackingTarget;
     private readonly Grid _root = new();
@@ -109,7 +110,7 @@ public sealed partial class HistoryWindow : Window
         Func<byte[], Task> copyImage,
         Func<string, Task> writeText,
         HistoryPanelStyle style,
-        HistoryTab? initialTab = null)
+        Func<HistoryTab?>? lastHistoryTab = null)
     {
         _history = history;
         _settings = settings;
@@ -118,9 +119,10 @@ public sealed partial class HistoryWindow : Window
         _store = store;
         _copyImage = copyImage;
         _writeText = writeText;
+        _lastHistoryTab = lastHistoryTab;
         Style = style;
         _clothesline = style == HistoryPanelStyle.Clothesline;
-        _selectedTab = _settings.Current.HistoryTabs.ResolveTab(initialTab);
+        _selectedTab = _settings.Current.HistoryTabs.ResolveTab(_lastHistoryTab?.Invoke());
         _slide = new WindowSlide(AppWindow, DispatcherQueue);
         _searchDelay = new Debouncer(DispatcherQueue, TimeSpan.FromMilliseconds(120), () => Reload());
         _bannerTimer = new UiTimer(DispatcherQueue, BannerDuration, HideBanner);
@@ -320,17 +322,18 @@ public sealed partial class HistoryWindow : Window
         ExitMultiSelect(refreshCards: true);
         var tabs = _settings.Current.HistoryTabs;
         var previousTab = _selectedTab;
-        var switchedToTarget = false;
+        var switchedTab = false;
         if (targetTab is { } requested && tabs.IsVisible(requested))
         {
             _selectedTab = requested;
             SetSearchTextSilently("");
-            switchedToTarget = _selectedTab != previousTab;
+            switchedTab = _selectedTab != previousTab;
         }
         else
         {
-            _selectedTab = tabs.ResolveTab(_selectedTab);
-            if (!_clothesline) SetSearchTextSilently("");
+            _selectedTab = tabs.ResolveTab(_lastHistoryTab?.Invoke() ?? _selectedTab);
+            switchedTab = _selectedTab != previousTab;
+            if (!_clothesline || switchedTab) SetSearchTextSilently("");
         }
         SyncFilterPills();
         UpdateCollapsedFilterChip();
@@ -350,7 +353,7 @@ public sealed partial class HistoryWindow : Window
             Log.Info($"晾衣架显示：{WindowHelper.DescribeStyle(Hwnd)}");
         }
         FocusInput();
-        var keepView = _clothesline && !switchedToTarget;
+        var keepView = _clothesline && !switchedTab;
         Reload(keepSelection: keepView, preserveScroll: keepView);
         if (!wasVisible)
         {
@@ -1060,14 +1063,26 @@ public sealed partial class HistoryWindow : Window
         try
         {
             IReadOnlyList<TodoRecord>? todos = null;
-            IReadOnlyList<QrRecord>? qrCodes = null;
+            IReadOnlyList<(QrRecord Qr, string ImageFilePath, bool HasImage)>? qrCodes = null;
             if (tab == HistoryTab.Todos)
             {
                 todos = await Task.Run(() => _store.Todos(), token);
             }
             else
             {
-                qrCodes = await Task.Run(() => _store.QrCodes(), token);
+                qrCodes = await Task.Run(() =>
+                {
+                    var items = _store.QrCodes();
+                    var result = new List<(QrRecord Qr, string ImageFilePath, bool HasImage)>(items.Count);
+                    foreach (var qr in items)
+                    {
+                        if (needle.Length > 0 && !SearchText.Matches(needle, SearchText.Normalize(qr.Content)))
+                            continue;
+                        var imagePath = QrCard.ResolveImageFilePath(qr);
+                        result.Add((qr, imagePath, File.Exists(imagePath)));
+                    }
+                    return (IReadOnlyList<(QrRecord Qr, string ImageFilePath, bool HasImage)>)result;
+                }, token);
             }
             if (_destroying || token.IsCancellationRequested || tab != _selectedTab) return;
             if (_contextMenuOpen || _toolbarMenuOpen || IsDragging)
@@ -1127,12 +1142,9 @@ public sealed partial class HistoryWindow : Window
             }
             else
             {
-                var filtered = qrCodes!
-                    .Where(qr => needle.Length == 0 || SearchText.Matches(needle, SearchText.Normalize(qr.Content)))
-                    .ToList();
-                foreach (var qr in filtered)
+                foreach (var (qr, imagePath, hasImage) in qrCodes!)
                 {
-                    var card = new QrCard(qr, now, _palette, hanging: _clothesline, scale: _scale);
+                    var card = new QrCard(qr, imagePath, hasImage, now, _palette, hanging: _clothesline, scale: _scale);
                     var created = card;
                     card.Element.Tapped += (_, e) =>
                     {
@@ -1149,7 +1161,7 @@ public sealed partial class HistoryWindow : Window
                     _items.Add(card);
                     _list.Children.Add(_clothesline ? SlotFor(card).Element : card.Element);
                 }
-                _count.Text = L($"{filtered.Count} 个", $"{filtered.Count}");
+                _count.Text = L($"{qrCodes.Count} 个", $"{qrCodes.Count}");
             }
             if (_collapsedCount is not null) _collapsedCount.Text = _count.Text;
 

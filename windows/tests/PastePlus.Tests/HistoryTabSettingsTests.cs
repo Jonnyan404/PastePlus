@@ -59,7 +59,7 @@ public class HistoryTabSettingsTests
         using (WithResolvedLanguage(ResolvedAppLanguage.En))
         {
             Assert.Equal("All", HistoryTab.All.Title());
-            Assert.Equal("Starred", HistoryTab.Favorites.Title());
+            Assert.Equal("Favorites", HistoryTab.Favorites.Title());
             Assert.Equal("Text", HistoryTab.Text.Title());
             Assert.Equal("Links", HistoryTab.Link.Title());
             Assert.Equal("Images", HistoryTab.Image.Title());
@@ -377,5 +377,43 @@ public class HistoryTabSettingsTests
         Assert.Equal(
             TodoShortcutAction.HideHistoryPanel,
             TodoShortcutRoutingPolicy.Resolve(true, withTodos, historyPanelVisible: true, HistoryTab.Todos));
+    }
+
+    [Fact]
+    public void SettingsServicePersistsLastHistoryTabAndResolvesHiddenTabFallback()
+    {
+        using var dir = new TestData.TempDirectory();
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 4, 15, 0, 0, TimeSpan.Zero));
+        var images = new ImageFileStore(dir.File("Images"));
+        using var store = HistoryStore.Open(dir.File("database.sqlite3"), images, clock);
+        var service = new SettingsService(store);
+
+        var changeCount = 0;
+        service.Changed += (_, _) => changeCount++;
+
+        Assert.Null(service.Current.LastHistoryTab);
+
+        service.Update(s => s with { LastHistoryTab = HistoryTab.Image });
+        Assert.Equal(HistoryTab.Image, service.Current.LastHistoryTab);
+        Assert.Equal(1, changeCount);
+        Assert.Equal(HistoryTab.Image, store.LoadSettings().LastHistoryTab);
+
+        // Updating to the same LastHistoryTab is a no-op and does not raise Changed.
+        service.Update(s => s with { LastHistoryTab = HistoryTab.Image });
+        Assert.Equal(1, changeCount);
+
+        // Switching to a tab that later gets hidden resolves to DefaultTab and can be persisted cleanly.
+        service.Update(s => s with { LastHistoryTab = HistoryTab.Todos });
+        service.Update(s => s with { HistoryTabs = s.HistoryTabs.SetVisible(HistoryTab.Todos, false) });
+        var resolved = service.Current.HistoryTabs.ResolveTab(service.Current.LastHistoryTab);
+        Assert.Equal(service.Current.HistoryTabs.DefaultTab, resolved);
+        Assert.NotEqual(HistoryTab.Todos, resolved);
+
+        service.Update(s => s with { LastHistoryTab = resolved });
+        Assert.Equal(resolved, store.LoadSettings().LastHistoryTab);
+
+        // Clearing LastHistoryTab back to null persists cleanly.
+        service.Update(s => s with { LastHistoryTab = null });
+        Assert.Null(store.LoadSettings().LastHistoryTab);
     }
 }

@@ -43,6 +43,7 @@ internal sealed class TrayWindow : Window
     private readonly IPasteTarget _pasteTarget;
     private readonly HistoryStore _store;
     private readonly Func<byte[], Task> _copyImage;
+    private readonly Func<HistoryTab?>? _lastHistoryTab;
     private readonly Grid _root = new();
     private readonly Debouncer _searchDelay;
     private readonly List<Control> _items = [];
@@ -63,6 +64,7 @@ internal sealed class TrayWindow : Window
     private bool _menuOpen;
     private bool _pendingReload;
     private bool _pendingKeepSelection;
+    private bool _suppressSearchChanged;
     private readonly TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs> _activated;
     private readonly TypedEventHandler<AppWindow, AppWindowClosingEventArgs> _closing;
     private Palette _palette = Palette.Paper;
@@ -93,13 +95,14 @@ internal sealed class TrayWindow : Window
     private DateTimeOffset _openedAt;
     private readonly EventHandler _changed;
 
-    public TrayWindow(HistoryService history, SettingsService settings, IPasteTarget pasteTarget, HistoryStore store, Func<byte[], Task> copyImage, HistoryTab? initialTab = null)
+    public TrayWindow(HistoryService history, SettingsService settings, IPasteTarget pasteTarget, HistoryStore store, Func<byte[], Task> copyImage, Func<HistoryTab?>? lastHistoryTab = null)
     {
         _history = history;
         _settings = settings;
         _pasteTarget = pasteTarget;
         _store = store; _copyImage = copyImage;
-        _tab = _settings.Current.HistoryTabs.ResolveTab(initialTab);
+        _lastHistoryTab = lastHistoryTab;
+        _tab = _settings.Current.HistoryTabs.ResolveTab(_lastHistoryTab?.Invoke());
         Content = _root;
         Title = L("PastePlus 托盘", "PastePlus Tray");
         var presenter = OverlappedPresenter.Create();
@@ -216,10 +219,18 @@ internal sealed class TrayWindow : Window
             Open(lastExternalTarget, atCursor: true, targetTab);
             return;
         }
-        if (targetTab is { } requested && _settings.Current.HistoryTabs.IsVisible(requested))
+        var tabs = _settings.Current.HistoryTabs;
+        if (targetTab is { } requested && tabs.IsVisible(requested))
         {
-            _search.Text = "";
+            SetSearchTextSilently("");
             SelectTab(requested);
+            return;
+        }
+        var resolved = tabs.ResolveTab(_lastHistoryTab?.Invoke() ?? _tab);
+        if (resolved != _tab)
+        {
+            SetSearchTextSilently("");
+            SelectTab(resolved);
         }
     }
 
@@ -235,9 +246,9 @@ internal sealed class TrayWindow : Window
         var previousTab = _tab;
         _tab = targetTab is { } requested && tabs.IsVisible(requested)
             ? requested
-            : tabs.ResolveTab(_tab);
+            : tabs.ResolveTab(_lastHistoryTab?.Invoke() ?? _tab);
         if (_tab != previousTab) TabChanged?.Invoke(this, _tab);
-        _search.Text = "";
+        SetSearchTextSilently("");
         _selected = 0;
         _showSelection = atCursor;
         var (cursorX, cursorY) = WindowHelper.CursorPosition();
@@ -266,6 +277,7 @@ internal sealed class TrayWindow : Window
     public void Hide()
     {
         _revision++;
+        _searchDelay.Stop();
         CloseActiveMenu();
         _pendingReload = false;
         _pendingKeepSelection = false;
@@ -331,7 +343,7 @@ internal sealed class TrayWindow : Window
         _scroller.ViewChanged += (_, _) => LoadMoreIfNeeded();
         Grid.SetRow(_scroller, 3);
         _root.Children.Add(_scroller);
-        _search.Text = text;
+        SetSearchTextSilently(text);
     }
 
     /// <summary>胶囊搜索框，外观同历史面板：放大镜 + 无边框输入框，聚焦时描边变成强调色。</summary>
@@ -357,6 +369,7 @@ internal sealed class TrayWindow : Window
         }
         _search.TextChanged += (_, _) =>
         {
+            if (_suppressSearchChanged) return;
             if (_search.Text.Length > 0) _showSelection = true;
             _searchDelay.Restart();
         };
@@ -404,6 +417,20 @@ internal sealed class TrayWindow : Window
         _deleteButton.Opacity = deletable ? 1 : 0;
         _deleteButton.IsHitTestVisible = deletable;
         _search.PlaceholderText = L($"搜索{_tab.Title()}", $"Search {_tab.Title()}");
+    }
+
+    private void SetSearchTextSilently(string text)
+    {
+        _searchDelay.Stop();
+        _suppressSearchChanged = true;
+        try
+        {
+            _search.Text = text;
+        }
+        finally
+        {
+            _suppressSearchChanged = false;
+        }
     }
 
     public void SelectTab(HistoryTab tab)

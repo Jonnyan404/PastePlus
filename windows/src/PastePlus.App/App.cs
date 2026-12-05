@@ -37,6 +37,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
     private const int OcrHotKeyId = 3;
     private const int CollageHotKeyId = 4;
     private const int TodoHotKeyId = 5;
+    private static readonly TimeSpan LastHistoryTabSaveDelay = TimeSpan.FromMilliseconds(750);
     private readonly List<int> _quickActionIds = [];
 
     private static class TrayCommand
@@ -87,6 +88,7 @@ public sealed partial class App : Application, IXamlMetadataProvider
     private bool _shuttingDown;
     private AppSettings? _appliedSettings;
     private HistoryTab? _lastHistoryTab;
+    private Debouncer? _lastHistoryTabSave;
     private CollageWindow? _collageWindow;
     private readonly List<UtilitiesWindow> _utilities = [];
     private readonly List<Window> _mediaWindows = [];
@@ -132,6 +134,10 @@ public sealed partial class App : Application, IXamlMetadataProvider
         _store = HistoryStore.Open(paths.Database, images);
         _settings = new SettingsService(_store);
         _lastHistoryTab = _settings.Current.LastHistoryTab;
+        _lastHistoryTabSave = new Debouncer(_dispatcher, LastHistoryTabSaveDelay, () =>
+        {
+            if (!_shuttingDown) PersistLastHistoryTab();
+        });
         PastePlus.Core.Localization.AppLocalization.SetPreference(_settings.Current.Language);
         // 与 mac 相同：载入时清掉重复的快捷键（截图优先保留），避免两个功能抢同一组合键。
         var (sanitized, clearedSlots) = HotKeyAssignment.Sanitize(_settings.Current);
@@ -185,8 +191,8 @@ public sealed partial class App : Application, IXamlMetadataProvider
 
         _tray = Track(new TrayIcon(messageWindow, AppInfo.IconPath, "PastePlus"));
         _notifier = Track(new Notifier(_tray.ShowNotification, ExternalLinks.Open));
-        _trayWindow = new TrayWindow(_history, _settings, _pasteTarget, _store, _clipboard.WriteImageAsync, _lastHistoryTab);
-        _trayWindow.TabChanged += (_, tab) => _lastHistoryTab = tab;
+        _trayWindow = new TrayWindow(_history, _settings, _pasteTarget, _store, _clipboard.WriteImageAsync, () => _lastHistoryTab);
+        _trayWindow.TabChanged += (_, tab) => OnHistoryTabChanged(tab);
         _trayWindow.SettingsRequested += (_, _) => OpenSettings();
         _trayWindow.HistoryRequested += (_, _) => _historyWindow.Show();
         _trayWindow.Notice += (_, message) => _notifier.Show("PastePlus", message);
@@ -229,8 +235,8 @@ public sealed partial class App : Application, IXamlMetadataProvider
             _clipboard.WriteImageAsync,
             text => { _clipboard.WriteText(text); return Task.CompletedTask; },
             _settings.Current.HistoryPanelStyle,
-            _lastHistoryTab);
-        _historyWindow.TabChanged += (_, tab) => _lastHistoryTab = tab;
+            () => _lastHistoryTab);
+        _historyWindow.TabChanged += (_, tab) => OnHistoryTabChanged(tab);
         _historyWindow.UtilitiesRequested += (_, qr) => OpenUtilities(qr);
         _historyWindow.Notice += (_, message) => _notifier.Show("PastePlus", message);
         _historyWindow.SettingsRequested += (_, _) => OpenSettings();
@@ -425,6 +431,10 @@ public sealed partial class App : Application, IXamlMetadataProvider
             _historyWindow.ApplyPreferences();
         if (previous is null || !Equals(settings.HistoryTabs, previous.HistoryTabs))
         {
+            if (_lastHistoryTab is { } last && !settings.HistoryTabs.IsVisible(last))
+            {
+                OnHistoryTabChanged(settings.HistoryTabs.ResolveTab(last));
+            }
             _historyWindow.ApplyTabSettings();
             _trayWindow.ApplyTabSettings();
         }
@@ -960,11 +970,15 @@ public sealed partial class App : Application, IXamlMetadataProvider
         return false;
     }
 
-    private void Shutdown()
+    private void OnHistoryTabChanged(HistoryTab tab)
     {
-        if (_shuttingDown) return;
-        _shuttingDown = true;
-        Log.Info("PastePlus 退出");
+        if (_lastHistoryTab == tab) return;
+        _lastHistoryTab = tab;
+        if (!_shuttingDown) _lastHistoryTabSave?.Restart();
+    }
+
+    private void PersistLastHistoryTab()
+    {
         try
         {
             if (_settings is not null && _lastHistoryTab != _settings.Current.LastHistoryTab)
@@ -976,6 +990,16 @@ public sealed partial class App : Application, IXamlMetadataProvider
         {
             Log.Error("保存上次历史标签失败", error);
         }
+    }
+
+    private void Shutdown()
+    {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+        Log.Info("PastePlus 退出");
+        _lastHistoryTabSave?.Dispose();
+        _lastHistoryTabSave = null;
+        PersistLastHistoryTab();
         EndScreenshot();
         foreach (var host in _captureHosts) host.Destroy();
         _captureHosts.Clear();

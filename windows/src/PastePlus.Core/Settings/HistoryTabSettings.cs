@@ -75,7 +75,7 @@ public static class HistoryTabs
     public static string Title(this HistoryTab tab) => tab switch
     {
         HistoryTab.All => L("全部", "All"),
-        HistoryTab.Favorites => L("收藏", "Starred"),
+        HistoryTab.Favorites => L("收藏", "Favorites"),
         HistoryTab.Text => L("文本", "Text"),
         HistoryTab.Link => L("链接", "Links"),
         HistoryTab.Image => L("图片", "Images"),
