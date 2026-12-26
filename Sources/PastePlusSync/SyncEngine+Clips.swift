@@ -192,7 +192,7 @@ extension SyncEngine {
         let decision = policy.decideLocal(
             fingerprint: clip.fingerprint, presence: clip.presence, now: clip.capturedAt, wallMillis: SyncClock.wallMillis
         )
-        let origin = currentArrival.flatMap { $0.fingerprint == clip.fingerprint ? origin(of: $0) : nil }
+        let origin: SyncClipOrigin? = currentArrival.flatMap { $0.fingerprint == clip.fingerprint ? self.origin(of: $0) : nil }
         finishTransfers(of: clip.fingerprint, with: clip.content)
         guard case let .send(id) = decision else {
             log("kept a local copy: \(decision)")
