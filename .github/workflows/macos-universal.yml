@@ -21,8 +21,10 @@ on:
         default: macos-26
         options:
           - macos-26
+          - macos-26-intel
           - macos-26-arm64
           - macos-15
+          - macos-15-intel
           - macos-15-arm64
       swift_args:
         description: "Extra SwiftPM args"
